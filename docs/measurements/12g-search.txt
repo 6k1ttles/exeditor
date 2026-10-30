@@ -1,0 +1,5 @@
+file_bytes=12884541479 open_ms=0.042 first_page_ms=1.270 preview_rows=128
+search_seconds=75.8359 search_MiB_s=162.03 matches=135626752 retained=250000 truncated=true
+VmHWM:	   14560 kB
+VmRSS:	    1552 kB
+checksum=11336

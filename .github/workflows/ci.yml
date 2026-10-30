@@ -1,0 +1,77 @@
+name: Test and package
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  checks:
+    name: Linux checks
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+      - name: Install GUI build dependencies
+        run: sudo apt-get update && sudo apt-get install -y libxkbcommon-dev libwayland-dev libx11-dev libxi-dev libxrandr-dev libgl1-mesa-dev
+      - run: cargo fmt --all -- --check
+      - run: cargo clippy --locked --all-targets --all-features -- -D warnings
+      - run: cargo test --locked --no-default-features
+      - run: cargo test --locked --all-features
+      - name: Check CSV fixture generator
+        run: |
+          python3 scripts/generate_csv.py /tmp/exeditor-fixture.csv --rows 1000
+          cargo run --locked --release --no-default-features --bin exeditor-bench -- /tmp/exeditor-fixture.csv --scan --lookups 10
+
+  windows:
+    name: Windows x64
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo test --locked --all-features
+      - name: Build portable package
+        shell: pwsh
+        run: ./scripts/build-windows.ps1
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ExEditor-windows-x64
+          path: dist/ExEditor-*-x86_64-pc-windows-msvc.zip
+          if-no-files-found: error
+
+  macos:
+    name: macOS ${{ matrix.arch }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: macos-15
+            arch: Apple-Silicon
+            target: aarch64-apple-darwin
+          - runner: macos-15-intel
+            arch: Intel
+            target: x86_64-apple-darwin
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo test --locked --all-features --target ${{ matrix.target }}
+      - name: Build app bundle
+        run: bash scripts/build-macos.sh ${{ matrix.target }}
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ExEditor-macos-${{ matrix.arch }}
+          path: dist/ExEditor-*-${{ matrix.target }}.zip
+          if-no-files-found: error

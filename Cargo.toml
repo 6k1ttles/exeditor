@@ -1,0 +1,36 @@
+[package]
+name = "exeditor"
+version = "0.1.0"
+edition = "2021"
+description = "A bounded-memory desktop editor for very large CSV files"
+license = "MIT"
+
+[features]
+default = ["gui"]
+gui = ["dep:eframe", "dep:rfd"]
+
+[dependencies]
+anyhow = "1"
+memmap2 = "0.9"
+memchr = "2"
+encoding_rs = "0.8"
+tempfile = "3"
+eframe = { version = "0.31", optional = true, default-features = false, features = ["default_fonts", "glow", "x11", "wayland"] }
+rfd = { version = "0.15", optional = true }
+
+[dev-dependencies]
+csv = "1"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = true
+
+[[bin]]
+name = "exeditor"
+path = "src/main.rs"
+required-features = ["gui"]
+
+[[bin]]
+name = "exeditor-bench"
+path = "src/bin/bench.rs"

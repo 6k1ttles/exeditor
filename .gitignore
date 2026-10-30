@@ -1,0 +1,5 @@
+/target/
+/work/
+/dist/
+__pycache__/
+*.partial
