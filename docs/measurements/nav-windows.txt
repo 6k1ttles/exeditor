@@ -1,0 +1,65 @@
+# Windows x64, NTFS, Rust 1.99.1, release, --nav --lookups 1000 --mode fast
+# Series 1: generated CSV, first map, three fresh processes reusing that map
+# repeat12.csv
+data_rows=135626752 file_bytes=12884541479
+file_bytes=12884541479 open_ms=88.133 first_page_ms=215.746 preview_rows=128
+nav=Saved index_job=true nav_lookup_ms=0.031 job_ms=20444.399 ready_ms=20748.351 rows=135626753 index_bytes=8388608 index_stride=256
+lookup_count=1000 lookup_p50_ms=0.045 lookup_p95_ms=0.071
+checksum=105336
+file_bytes=12884541479 open_ms=0.140 first_page_ms=0.103 preview_rows=128
+nav=NativeHit index_job=false nav_lookup_ms=3.116 job_ms=0.000 ready_ms=3.490 rows=135626753 index_bytes=4238344 index_stride=256
+lookup_count=1000 lookup_p50_ms=0.042 lookup_p95_ms=0.058
+checksum=105336
+file_bytes=12884541479 open_ms=0.134 first_page_ms=0.225 preview_rows=128
+nav=NativeHit index_job=false nav_lookup_ms=2.850 job_ms=0.000 ready_ms=3.348 rows=135626753 index_bytes=4238344 index_stride=256
+lookup_count=1000 lookup_p50_ms=0.043 lookup_p95_ms=0.059
+checksum=105336
+file_bytes=12884541479 open_ms=0.134 first_page_ms=0.093 preview_rows=128
+nav=NativeHit index_job=false nav_lookup_ms=2.855 job_ms=0.000 ready_ms=3.197 rows=135626753 index_bytes=4238344 index_stride=256
+lookup_count=1000 lookup_p50_ms=0.041 lookup_p95_ms=0.053
+checksum=105336
+rows.nav file_bytes=4238464
+
+# mixed12.csv
+data_rows=69200000 file_bytes=12881475178
+file_bytes=12881475178 open_ms=90.858 first_page_ms=219.275 preview_rows=128
+nav=Saved index_job=true nav_lookup_ms=0.030 job_ms=11483.263 ready_ms=11793.475 rows=69200001 index_bytes=4194304 index_stride=256
+lookup_count=1000 lookup_p50_ms=0.043 lookup_p95_ms=0.064
+checksum=201341
+file_bytes=12881475178 open_ms=0.136 first_page_ms=0.124 preview_rows=128
+nav=NativeHit index_job=false nav_lookup_ms=1.675 job_ms=0.000 ready_ms=1.966 rows=69200001 index_bytes=2162504 index_stride=256
+lookup_count=1000 lookup_p50_ms=0.048 lookup_p95_ms=0.077
+checksum=201341
+file_bytes=12881475178 open_ms=0.157 first_page_ms=0.122 preview_rows=128
+nav=NativeHit index_job=false nav_lookup_ms=1.892 job_ms=0.000 ready_ms=2.206 rows=69200001 index_bytes=2162504 index_stride=256
+lookup_count=1000 lookup_p50_ms=0.047 lookup_p95_ms=0.068
+checksum=201341
+file_bytes=12881475178 open_ms=0.145 first_page_ms=0.125 preview_rows=128
+nav=NativeHit index_job=false nav_lookup_ms=1.862 job_ms=0.000 ready_ms=2.166 rows=69200001 index_bytes=2162504 index_stride=256
+lookup_count=1000 lookup_p50_ms=0.044 lookup_p95_ms=0.062
+checksum=201341
+rows.nav file_bytes=2162624
+
+# Series 2: separate runs with process memory sampling in PowerShell
+repeat12 build sample_count=4824 max_peak_working_set_bytes=31318016 max_sampled_private_bytes=19865600
+file_bytes=12884541479 open_ms=0.222 first_page_ms=0.102 preview_rows=128
+nav=Saved index_job=true nav_lookup_ms=0.024 job_ms=80995.405 ready_ms=81000.087 rows=135626753 index_bytes=8388608 index_stride=256
+lookup_count=1000 lookup_p50_ms=0.047 lookup_p95_ms=0.072
+checksum=105336
+repeat12 reuse sample_count=6 max_peak_working_set_bytes=17866752 max_sampled_private_bytes=6254592
+file_bytes=12884541479 open_ms=0.142 first_page_ms=0.094 preview_rows=128
+nav=NativeHit index_job=false nav_lookup_ms=3.272 job_ms=0.000 ready_ms=7.019 rows=135626753 index_bytes=4238344 index_stride=256
+lookup_count=1000 lookup_p50_ms=0.046 lookup_p95_ms=0.079
+checksum=105336
+repeat12 identical_map=true
+mixed12 build sample_count=4963 max_peak_working_set_bytes=21979136 max_sampled_private_bytes=11485184
+file_bytes=12881475178 open_ms=0.162 first_page_ms=0.144 preview_rows=128
+nav=Saved index_job=true nav_lookup_ms=0.024 job_ms=83533.797 ready_ms=83538.936 rows=69200001 index_bytes=4194304 index_stride=256
+lookup_count=1000 lookup_p50_ms=0.053 lookup_p95_ms=0.082
+checksum=201341
+mixed12 reuse sample_count=8 max_peak_working_set_bytes=13717504 max_sampled_private_bytes=4177920
+file_bytes=12881475178 open_ms=0.158 first_page_ms=0.130 preview_rows=128
+nav=NativeHit index_job=false nav_lookup_ms=2.306 job_ms=0.000 ready_ms=8.127 rows=69200001 index_bytes=2162504 index_stride=256
+lookup_count=1000 lookup_p50_ms=0.052 lookup_p95_ms=0.074
+checksum=201341
+mixed12 identical_map=true

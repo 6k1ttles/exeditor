@@ -3,8 +3,8 @@
 
 use crate::csv::{decode_record_at, encode_record};
 use crate::delta::DeltaSnapshot;
-use crate::index::SparseIndex;
-use crate::storage::{Encoding, Source};
+use crate::index::{NavigationStatus, SparseIndex};
+use crate::storage::{Encoding, Reader, Source};
 use anyhow::{bail, Context, Result};
 use std::fs;
 use std::io::{BufWriter, Write};
@@ -304,7 +304,36 @@ impl IndexBatch {
     }
 }
 
-/// Continue a partial index. Exact row counts require reading the whole file once.
+/// Publish only a contiguous, complete map. Persistence is best effort, since
+/// a read-only CSV directory must still allow navigation and search.
+fn finish_index(
+    source: &Source,
+    index: &RwLock<SparseIndex>,
+    reader: &Reader,
+    control: &JobControl,
+) -> Result<()> {
+    check_control(control)?;
+    source.validate()?;
+    let snapshot = {
+        let mut current = index.write().unwrap_or_else(|e| e.into_inner());
+        if current.scanned_bytes() != source.len {
+            bail!("Индекс не покрывает весь CSV");
+        }
+        current.finish();
+        if current.navigation() != NavigationStatus::Pending {
+            return Ok(());
+        }
+        current.clone()
+    };
+    let saved = snapshot.persist(source, reader.content_digest()).is_ok();
+    index
+        .write()
+        .unwrap_or_else(|e| e.into_inner())
+        .record_persistence(saved);
+    source.validate()
+}
+
+/// Continue a partial index, or validate a portable cache in the background.
 pub fn run_index(
     source: Arc<Source>,
     index: Arc<RwLock<SparseIndex>>,
@@ -316,14 +345,35 @@ pub fn run_index(
     let mut batch = IndexBatch::new();
     let result = (|| {
         source.validate()?;
-        let (mut row, mut offset) = {
+        check_control(&control)?;
+        let (mut row, mut offset, pending) = {
             let current = index.read().unwrap_or_else(|e| e.into_inner());
-            (current.rows(), current.scanned_bytes())
+            (
+                current.rows(),
+                current.scanned_bytes(),
+                current.navigation() == NavigationStatus::Pending,
+            )
         };
+        if pending && source.version.is_none() {
+            let verified = SparseIndex::verify_cached(&source, |bytes| {
+                control.checkpoint(bytes)?;
+                status.bytes += bytes as u64;
+                publish(&progress, &status);
+                Ok(())
+            })?;
+            if let Some(restored) = verified {
+                status.rows = restored.rows();
+                *index.write().unwrap_or_else(|e| e.into_inner()) = restored;
+                return Ok(());
+            }
+        }
         status.rows = row;
         status.bytes = offset;
         let mut reader = source.reader();
         reader.set_sequential(true);
+        if pending && source.version.is_none() {
+            reader.hash_prefix(offset, |bytes| control.checkpoint(bytes))?;
+        }
         let mut record = Vec::new();
         let mut pending_bytes = 0;
         let mut last_publish = Instant::now();
@@ -350,10 +400,8 @@ pub fn run_index(
             }
         }
         control.checkpoint(pending_bytes)?;
-        source.validate()?;
         batch.flush(&index);
-        index.write().unwrap_or_else(|e| e.into_inner()).finish();
-        Ok(())
+        finish_index(&source, &index, &reader, &control)
     })();
     batch.flush(&index);
     finish(&mut status, &result);
@@ -389,6 +437,16 @@ pub fn run_search(
         let matcher = Matcher::new(query);
         let mut reader = source.reader();
         reader.set_sequential(true);
+        let (building, pending) = {
+            let current = index.read().unwrap_or_else(|e| e.into_inner());
+            (
+                current.needs_index_job(),
+                current.navigation() == NavigationStatus::Pending,
+            )
+        };
+        if pending && source.version.is_none() {
+            reader.hash_prefix(0, |bytes| control.checkpoint(bytes))?;
+        }
         let mut record = Vec::new();
         let mut offset = 0;
         let mut row = 0;
@@ -427,7 +485,9 @@ pub fn run_search(
                     status.truncated = true;
                 }
             }
-            batch.push(row, offset, next_offset);
+            if building {
+                batch.push(row, offset, next_offset);
+            }
             pending_bytes += (next_offset - offset) as usize;
             offset = next_offset;
             row += 1;
@@ -445,10 +505,12 @@ pub fn run_search(
             }
         }
         control.checkpoint(pending_bytes)?;
-        source.validate()?;
         batch.flush(&index);
-        index.write().unwrap_or_else(|e| e.into_inner()).finish();
-        Ok(())
+        if building {
+            finish_index(&source, &index, &reader, &control)
+        } else {
+            source.validate()
+        }
     })();
     batch.flush(&index);
     finish(&mut status, &result);

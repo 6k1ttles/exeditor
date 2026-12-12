@@ -15,14 +15,18 @@ use std::{
     time::SystemTime,
 };
 
+mod version;
+
 pub const WINDOW_BYTES: usize = 8 * 1024 * 1024;
 pub const DEFAULT_MAX_RECORD_BYTES: usize = 8 * 1024 * 1024;
 
+/// The numeric tags are part of the version 1 navigation key.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[repr(u8)]
 pub enum Encoding {
     #[default]
-    Utf8,
-    Windows1251,
+    Utf8 = 0,
+    Windows1251 = 1,
 }
 
 #[derive(Debug, Clone)]
@@ -51,8 +55,10 @@ pub struct Source {
     pub options: CsvOptions,
     file: File,
     modified: Option<SystemTime>,
+    /// Opaque file-system change token. Volumes without one use a content digest.
+    pub(crate) version: Option<blake3::Hash>,
     #[cfg(unix)]
-    identity: (u64, u64),
+    identity: (u64, u64, i64, i64),
 }
 
 impl Source {
@@ -82,19 +88,16 @@ impl Source {
         if !metadata.is_file() {
             bail!("Можно открыть только обычный файл");
         }
-        #[cfg(unix)]
-        let identity = {
-            use std::os::unix::fs::MetadataExt;
-            (metadata.dev(), metadata.ino())
-        };
+        let version = version::read(&file, &path);
         Ok(Arc::new(Self {
             path,
             len: metadata.len(),
             options,
             file,
             modified: metadata.modified().ok(),
+            version,
             #[cfg(unix)]
-            identity,
+            identity: version::identity(&metadata),
         }))
     }
 
@@ -104,6 +107,7 @@ impl Source {
             map: None,
             map_offset: 0,
             sequential: false,
+            digest: None,
         }
     }
 
@@ -111,8 +115,7 @@ impl Source {
         let unchanged = metadata.len() == self.len && metadata.modified().ok() == self.modified;
         #[cfg(unix)]
         {
-            use std::os::unix::fs::MetadataExt;
-            unchanged && (metadata.dev(), metadata.ino()) == self.identity
+            unchanged && version::identity(metadata) == self.identity
         }
         #[cfg(not(unix))]
         {
@@ -133,6 +136,44 @@ impl Source {
         }
         Ok(())
     }
+
+    /// Recheck the file generation before trusting or publishing persistent offsets.
+    pub(crate) fn validate_generation(&self) -> Result<()> {
+        self.validate()?;
+        if self.version.is_some() && self.version != version::read(&self.file, &self.path) {
+            bail!("Версия файла изменилась во время обработки");
+        }
+        Ok(())
+    }
+
+    /// Excludes the header switch, which affects presentation only.
+    pub(crate) fn navigation_key(&self) -> blake3::Hash {
+        let mut key = blake3::Hasher::new();
+        key.update(&[self.options.delimiter, self.options.encoding as u8]);
+        key.update(&(self.options.max_record_bytes as u64).to_le_bytes());
+        key.update(self.path.as_os_str().as_encoded_bytes());
+        key.finalize()
+    }
+
+    pub(crate) fn navigation_signature(&self) -> blake3::Hash {
+        let mut hash = blake3::Hasher::new();
+        hash.update(self.navigation_key().as_bytes());
+        hash.update(&self.len.to_le_bytes());
+        if let Some(time) = self.modified {
+            let duration = time.duration_since(SystemTime::UNIX_EPOCH);
+            hash.update(&[u8::from(duration.is_ok())]);
+            hash.update(
+                &duration
+                    .unwrap_or_else(|e| e.duration())
+                    .as_nanos()
+                    .to_le_bytes(),
+            );
+        }
+        if let Some(version) = self.version {
+            hash.update(version.as_bytes());
+        }
+        hash.finalize()
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -149,6 +190,7 @@ pub struct Reader {
     map: Option<Mmap>,
     map_offset: u64,
     sequential: bool,
+    digest: Option<Box<blake3::Hasher>>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -160,6 +202,38 @@ enum FieldState {
 }
 
 impl Reader {
+    /// Start hashing at byte zero, including any prefix already visited by the GUI.
+    /// Subsequent mappings extend the digest during the normal sequential scan.
+    pub(crate) fn hash_prefix(
+        &mut self,
+        end: u64,
+        mut checkpoint: impl FnMut(usize) -> Result<()>,
+    ) -> Result<()> {
+        self.digest = Some(Box::default());
+        self.map = None;
+        let mut position = 0;
+        let limit = if end == self.source.len {
+            end
+        } else {
+            end / WINDOW_BYTES as u64 * WINDOW_BYTES as u64
+        };
+        while position < limit {
+            checkpoint(0)?;
+            self.ensure_window(position)?;
+            let bytes = self.mapped_bytes();
+            checkpoint(bytes)?;
+            position += bytes as u64;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn content_digest(&self) -> Option<blake3::Hash> {
+        self.digest
+            .as_ref()
+            .filter(|h| h.count() == self.source.len)
+            .map(|h| h.finalize())
+    }
+
     /// Bounded window readahead helps sequential jobs avoid one physical read
     /// per page. Foreground random lookups keep readahead disabled. Throughput
     /// is separately limited by JobControl, rather than by serial page faults.
@@ -189,10 +263,11 @@ impl Reader {
         // platforms (including Windows' 64 KiB mapping alignment).
         self.map_offset = offset / WINDOW_BYTES as u64 * WINDOW_BYTES as u64;
         let len = (self.source.len - self.map_offset).min(WINDOW_BYTES as u64) as usize;
-        self.map = None; // Never retain the old and new mapped windows together.
-                         // SAFETY: the handle is read-only and the range is checked against the
-                         // current metadata. Windows denies external writers. On Unix the public
-                         // Source contract requires that the input remains immutable while open.
+        // Never retain the old and new mapped windows together.
+        self.map = None;
+        // SAFETY: the handle is read-only and the range is checked against the
+        // current metadata. Windows denies external writers. On Unix the public
+        // Source contract requires that the input remains immutable while open.
         let map = unsafe {
             MmapOptions::new()
                 .offset(self.map_offset)
@@ -208,6 +283,12 @@ impl Reader {
         } else {
             memmap2::Advice::Random
         });
+        if let Some(hash) = &mut self.digest {
+            if hash.count() != self.map_offset {
+                bail!("Нарушена последовательность проверки CSV");
+            }
+            hash.update(&map);
+        }
         self.map = Some(map);
         Ok(())
     }

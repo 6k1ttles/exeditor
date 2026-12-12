@@ -16,11 +16,12 @@ fn main() -> Result<()> {
     let path = match args.next() {
         Some(s) if s != "--help" && s != "-h" => PathBuf::from(s),
         _ => {
-            println!("exeditor-bench PATH [--scan] [--search TEXT] [--ignore-case] [--lookups N] [--mode quiet|balanced|fast]\nMeasurements use the production engine; warm filesystem caches affect results.");
+            println!("exeditor-bench PATH [--scan | --nav] [--search TEXT] [--ignore-case] [--lookups N] [--mode quiet|balanced|fast]\n--nav uses the GUI navigation cache. --scan always measures a fresh in-memory index.");
             return Ok(());
         }
     };
     let mut scan = false;
+    let mut navigation = false;
     let mut search = None;
     let mut case_sensitive = true;
     let mut lookups = 100usize;
@@ -28,6 +29,7 @@ fn main() -> Result<()> {
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--scan" => scan = true,
+            "--nav" => navigation = true,
             "--ignore-case" => case_sensitive = false,
             "--search" => search = Some(args.next().context("missing search text")?),
             "--lookups" => lookups = args.next().context("missing lookup count")?.parse()?,
@@ -42,9 +44,18 @@ fn main() -> Result<()> {
             _ => bail!("unknown argument: {arg}"),
         }
     }
-    let started = Instant::now();
+    if navigation && scan {
+        bail!("choose either --nav or --scan");
+    }
+    let opening = Instant::now();
     let source = Source::open(&path, CsvOptions::default())?;
-    let open_ms = started.elapsed().as_secs_f64() * 1000.0;
+    let open_ms = opening.elapsed().as_secs_f64() * 1000.0;
+    let index = Arc::new(RwLock::new(if navigation {
+        SparseIndex::open(&source)
+    } else {
+        SparseIndex::new(65_536)
+    }));
+    let lookup_ms = opening.elapsed().as_secs_f64() * 1000.0 - open_ms;
     let started = Instant::now();
     let mut reader = source.reader();
     let mut offset = 0;
@@ -66,25 +77,35 @@ fn main() -> Result<()> {
         started.elapsed().as_secs_f64() * 1000.0
     );
     drop(reader);
-    if scan {
-        let index = Arc::new(RwLock::new(SparseIndex::new(65_536)));
+    if scan || navigation {
         let progress = Arc::new(Mutex::new(JobProgress::default()));
-        let started = Instant::now();
-        run_index(
-            source.clone(),
-            index.clone(),
-            Arc::new(JobControl::new(mode)),
-            progress,
-        )?;
-        let seconds = started.elapsed().as_secs_f64();
+        let scan_start = Instant::now();
+        let needs_job = index.read().unwrap().needs_index_job();
+        if needs_job {
+            run_index(
+                source.clone(),
+                index.clone(),
+                Arc::new(JobControl::new(mode)),
+                progress,
+            )?;
+        }
+        let seconds = scan_start.elapsed().as_secs_f64();
         let index = index.read().unwrap();
-        println!(
-            "scan_seconds={seconds:.4} scan_MiB_s={:.2} rows={} index_bytes={} index_stride={}",
-            source.len as f64 / (1024.0 * 1024.0) / seconds,
-            index.rows(),
-            index.memory_bytes(),
-            index.stride()
-        );
+        if navigation {
+            println!(
+                "nav={:?} index_job={needs_job} nav_lookup_ms={lookup_ms:.3} job_ms={:.3} ready_ms={:.3} rows={} index_bytes={} index_stride={}",
+                index.navigation(), seconds * 1000.0, opening.elapsed().as_secs_f64() * 1000.0,
+                index.rows(), index.memory_bytes(), index.stride()
+            );
+        } else {
+            println!(
+                "scan_seconds={seconds:.4} scan_MiB_s={:.2} rows={} index_bytes={} index_stride={}",
+                source.len as f64 / (1024.0 * 1024.0) / seconds,
+                index.rows(),
+                index.memory_bytes(),
+                index.stride()
+            );
+        }
         if index.rows() > 0 && lookups > 0 {
             let mut latencies = Vec::with_capacity(lookups.min(100_000));
             let mut reader = source.reader();
@@ -119,7 +140,6 @@ fn main() -> Result<()> {
         }
     }
     if let Some(text) = search {
-        let index = Arc::new(RwLock::new(SparseIndex::new(65_536)));
         let state = Arc::new(Mutex::new(SearchState::default()));
         let started = Instant::now();
         run_search(

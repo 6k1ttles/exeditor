@@ -13,7 +13,7 @@ use eframe::egui::{self, Color32, RichText};
 use exeditor::{
     csv::decode_record_at,
     delta::{DeltaBuffer, DeltaSnapshot},
-    index::SparseIndex,
+    index::{NavigationStatus, SparseIndex},
     jobs::{self, IoMode, JobControl, JobProgress, SearchHit, SearchQuery, SearchState},
     storage::{CsvOptions, Encoding, Source},
 };
@@ -150,7 +150,6 @@ pub struct ExeditorApp {
     pending_page: Option<PageRequest>,
     background: Option<Background>,
     pending_job: Option<JobTask>,
-    last_progress: Option<(String, JobProgress)>,
     page: Option<Page>,
     page_start: u64,
     column_start: usize,
@@ -336,7 +335,7 @@ fn open_source(
     cancelled: &AtomicBool,
 ) -> Result<ForegroundResult> {
     let source = Source::open(&path, options)?;
-    let index = Arc::new(RwLock::new(SparseIndex::new(65_536)));
+    let index = Arc::new(RwLock::new(SparseIndex::open(&source)));
     let mut headings = Vec::new();
     if header {
         if let Some(record) = source.reader().next_record(0)? {
@@ -420,7 +419,6 @@ impl ExeditorApp {
             pending_page: None,
             background: None,
             pending_job: None,
-            last_progress: None,
             page: None,
             page_start: 0,
             column_start: 0,
@@ -638,7 +636,6 @@ impl ExeditorApp {
             }
             context.request_repaint();
         });
-        self.last_progress = None;
         control.set_paused(self.foreground.is_some());
         self.background = Some(Background {
             handle,
@@ -684,12 +681,24 @@ impl ExeditorApp {
                     self.applied_query = None;
                     self.editor = None;
                     self.pending_page = None;
+                    self.pending_job = None;
                     self.error = None;
-                    self.notice = "Файл открыт. Изменения хранятся в памяти до экспорта.".into();
-                    self.queue_job(JobTask::Index {
-                        source: opened.source,
-                        index: opened.index,
-                    });
+                    let needs_index = opened
+                        .index
+                        .read()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .needs_index_job();
+                    if needs_index {
+                        self.notice =
+                            "Файл открыт. Изменения хранятся в памяти до экспорта.".into();
+                        self.queue_job(JobTask::Index {
+                            source: opened.source,
+                            index: opened.index,
+                        });
+                    } else {
+                        self.notice =
+                            "Карта строк загружена. Доступна навигация по всему файлу.".into();
+                    }
                 }
                 Ok(ForegroundResult::Page(page)) => {
                     self.page = Some(page);
@@ -759,7 +768,7 @@ impl ExeditorApp {
                 if !job.control.is_cancelled() {
                     self.error = Some(error.clone());
                 }
-            } else {
+            } else if !job.control.is_cancelled() {
                 self.notice = match job.label {
                     "Экспорт" => {
                         "Экспорт завершён. Новый файл сохранён; правки остаются доступны для Undo."
@@ -768,10 +777,22 @@ impl ExeditorApp {
                     "Поиск" => {
                         format!("Поиск завершён: {} совпадений", number(progress.matches))
                     }
-                    _ => "Индекс готов. Доступна навигация по всему файлу.".into(),
+                    _ => match self
+                        .index
+                        .read()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .navigation()
+                    {
+                        NavigationStatus::DigestHit => {
+                            "Карта строк проверена по содержимому файла.".into()
+                        }
+                        NavigationStatus::Unavailable => {
+                            "Не удалось записать карту строк. Навигация доступна в памяти.".into()
+                        }
+                        _ => "Индекс готов. Доступна навигация по всему файлу.".into(),
+                    },
                 };
             }
-            self.last_progress = Some((job.label.to_owned(), progress));
             if job.handle.join().is_err() {
                 self.error = Some("Ошибка фонового потока".into());
             }
@@ -1083,7 +1104,10 @@ impl ExeditorApp {
             if self.mode != old_mode { if let Some(job) = &self.background { job.control.set_mode(self.mode); } }
             ui.label(RichText::new("Лимит фонового чтения. Для HDD начните с «Бережно». Процент загрузки диска зависит от ОС и других программ.").small().color(MUTED));
             ui.add_space(10.0);
-            let (indexed, index_bytes, complete) = { let index = self.index.read().unwrap_or_else(|p| p.into_inner()); (index.rows(), index.memory_bytes(), index.complete()) };
+            let (indexed, index_bytes, complete, needs_job) = {
+                let index = self.index.read().unwrap_or_else(|p| p.into_inner());
+                (index.rows(), index.memory_bytes(), index.complete(), index.needs_index_job())
+            };
             egui::Grid::new("memory").num_columns(2).spacing([12.0, 7.0]).show(ui, |ui| {
                 ui.label("Индекс"); ui.label(bytes(index_bytes as u64)); ui.end_row();
                 ui.label("Правки"); ui.label(format!("{} / 32 МиБ", bytes(self.delta.memory_bytes() as u64))); ui.end_row();
@@ -1093,7 +1117,7 @@ impl ExeditorApp {
             ui.label(RichText::new("Это бюджеты структур, не общий RSS. Файловым кешем управляет ОС.").small().color(MUTED));
             ui.add_space(10.0);
             ui.label(format!("{} строк {}", number(indexed), if complete { "в файле" } else { "проиндексировано" }));
-            if self.background.is_none() && !complete && ui.button("Продолжить индексирование").clicked() {
+            if self.background.is_none() && needs_job && ui.button("Продолжить индексирование").clicked() {
                 if let Some(source) = &self.source { self.queue_job(JobTask::Index { source: source.clone(), index: self.index.clone() }); }
             }
             ui.add_space(15.0); ui.separator(); ui.add_space(8.0);
@@ -1742,6 +1766,70 @@ mod tests {
         let path = file.into_temp_path();
         let source = Source::open(&path, options).unwrap();
         (path, source)
+    }
+
+    #[test]
+    fn reopening_with_a_different_header_setting_reuses_physical_offsets() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("input.csv");
+        let data = "id,name\n".to_owned() + &"1,example\n".repeat(1023) + "1024,last\n";
+        std::fs::write(&path, data).unwrap();
+        let cancelled = AtomicBool::new(false);
+        let open = |header| {
+            let result =
+                open_source(path.clone(), CsvOptions::default(), header, &cancelled).unwrap();
+            let ForegroundResult::Opened(opened) = result else {
+                panic!("expected an open document");
+            };
+            opened
+        };
+        let finish = |doc: &Opened| {
+            jobs::run_index(
+                doc.source.clone(),
+                doc.index.clone(),
+                Arc::new(JobControl::new(IoMode::Fast)),
+                Arc::default(),
+            )
+            .unwrap();
+        };
+        let first = open(true);
+        assert_eq!(first.headings, ["id", "name"]);
+        assert!(first.index.read().unwrap().needs_index_job());
+        finish(&first);
+        assert_eq!(
+            first.index.read().unwrap().navigation(),
+            NavigationStatus::Saved
+        );
+        drop(first);
+
+        let reopened = open(false);
+        assert_eq!(reopened.page.rows[0].cells, ["id", "name"]);
+        if reopened.index.read().unwrap().needs_index_job() {
+            finish(&reopened);
+            assert_eq!(
+                reopened.index.read().unwrap().navigation(),
+                NavigationStatus::DigestHit
+            );
+        } else {
+            assert_eq!(
+                reopened.index.read().unwrap().navigation(),
+                NavigationStatus::NativeHit
+            );
+        }
+        let page = read_page(
+            PageRequest {
+                source: reopened.source,
+                index: reopened.index,
+                start: 1024,
+                column: 0,
+                header: false,
+                hits: None,
+            },
+            &cancelled,
+        )
+        .unwrap();
+        assert_eq!(page.rows[0].cells, ["1024", "last"]);
+        assert!(page.eof);
     }
 
     #[test]

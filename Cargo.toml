@@ -11,12 +11,20 @@ gui = ["dep:eframe", "dep:rfd"]
 
 [dependencies]
 anyhow = "1"
+blake3 = { version = "1", features = ["pure"] }
 memmap2 = "0.9"
 memchr = "2"
 encoding_rs = "0.8"
 tempfile = "3"
 eframe = { version = "0.31", optional = true, default-features = false, features = ["default_fonts", "glow", "x11", "wayland"] }
 rfd = { version = "0.15", optional = true }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Storage_FileSystem", "Win32_System_IO", "Win32_System_Ioctl"] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2 = "0.6"
+objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSURL", "NSString", "NSError", "NSData", "NSCoder", "NSKeyedArchiver"] }
 
 [dev-dependencies]
 csv = "1"
