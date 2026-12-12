@@ -2,9 +2,10 @@
 //! Each lane owns exactly one reusable block. Workers never touch the file,
 //! navigation lock, result list, bandwidth clock or mutable edit buffer.
 
-use super::{check_control, JobControl, Matcher, IO_BATCH, ROW_BATCH};
+use super::{check_control, JobControl, IO_BATCH};
 use crate::csv::scan::{self, Framer};
 use crate::delta::DeltaSnapshot;
+use crate::filter::CompiledFilter;
 use crate::records::{RecordSource, RowPosition};
 use crate::storage::{Reader, Source};
 use anyhow::{ensure, Context, Result};
@@ -77,7 +78,7 @@ impl Block {
         &mut self,
         source: &Source,
         control: &JobControl,
-        matcher: Option<&Matcher>,
+        matcher: Option<&CompiledFilter>,
         scratch: &mut Vec<u8>,
     ) -> Result<()> {
         scan::visit(
@@ -87,9 +88,7 @@ impl Block {
             self.quote_free,
             &source.options,
             |record| {
-                if self.ends.len().is_multiple_of(ROW_BATCH) {
-                    ensure!(!control.is_cancelled(), "Операция отменена");
-                }
+                ensure!(!control.is_cancelled(), "Операция отменена");
                 if let Some(matcher) = matcher {
                     let matched = matcher.matches_original(source, record, scratch)?;
                     self.selected.push(u8::from(matched));
@@ -115,7 +114,7 @@ impl Block {
         &mut self,
         first: u64,
         source: &Source,
-        matcher: &Matcher,
+        matcher: &CompiledFilter,
         delta: &DeltaSnapshot,
         control: &JobControl,
     ) -> Result<()> {
@@ -151,7 +150,7 @@ impl Lane {
         scope: &'scope thread::Scope<'scope, 'env>,
         source: &'scope Source,
         control: &'scope JobControl,
-        matcher: Option<&'scope Matcher>,
+        matcher: Option<&'scope CompiledFilter>,
     ) -> Result<Self> {
         let (input, tasks) = mpsc::sync_channel::<Block>(1);
         let (results, output) = mpsc::sync_channel(1);
@@ -189,7 +188,7 @@ pub(super) fn run(
     reader: &mut Reader,
     control: &JobControl,
     mut first: RowPosition,
-    matcher: Option<&Matcher>,
+    matcher: Option<&CompiledFilter>,
     mut consume: impl FnMut(RowPosition, &mut Block) -> Result<()>,
 ) -> Result<()> {
     check_control(control)?;
@@ -337,5 +336,122 @@ mod tests {
                 assert_eq!(index.navigation(), NavigationStatus::Saved);
             }
         }
+    }
+
+    #[test]
+    fn csv_search_merges_live_edits_and_undo_redo_on_both_sides_of_publication() {
+        use crate::delta::DeltaBuffer;
+        use crate::filter::{Condition, Operator};
+        use crate::jobs::{run_search, SearchState};
+        use crate::records::RecordCursor;
+
+        const TIMEOUT: Duration = Duration::from_secs(5);
+        const WIDTH: usize = b"keep,no\n".len();
+        let rows_per_block = (IO_BATCH / WIDTH) as u64;
+        let future = rows_per_block + 64;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("live.csv");
+        let mut bytes = b"keep,no\n".repeat(2 * rows_per_block as usize);
+        let start = future as usize * WIDTH;
+        bytes[start..start + 4].copy_from_slice(b"miss");
+        fs::write(&path, bytes).unwrap();
+        let source = Source::open(&path, CsvOptions::default()).unwrap();
+        let plan = CompiledFilter::compile(vec![vec![
+            Condition {
+                columns: vec![0],
+                operator: Operator::Equals,
+                value: "keep".into(),
+                case_sensitive: true,
+            },
+            Condition {
+                columns: vec![1],
+                operator: Operator::NotEquals,
+                value: "xx".into(),
+                case_sensitive: true,
+            },
+        ]])
+        .unwrap();
+        let state = Arc::<Mutex<SearchState>>::default();
+        let update = |delta: &DeltaBuffer| {
+            let (row, _) = delta.last_change().unwrap();
+            let mut cursor = source.cursor();
+            let original = cursor.read_at(row * WIDTH as u64).unwrap().unwrap();
+            let fields = source
+                .fields_with_edits(row, original, &delta.snapshot_row(row))
+                .unwrap();
+            state
+                .lock()
+                .unwrap()
+                .revise(row, plan.matches(&fields))
+                .unwrap();
+        };
+        let mut delta = DeltaBuffer::new(4096, 4096);
+        delta.set(64, 0, "keep", "miss".into()).unwrap();
+        let launch = delta.snapshot();
+        delta.set(65, 0, "keep", "miss".into()).unwrap();
+        update(&delta);
+
+        let (entered, paused) = mpsc::channel();
+        let (resume, gate) = mpsc::channel();
+        let gate = Mutex::new(gate);
+        let mut control = JobControl::new(IoMode::Fast);
+        control.after_block_parse = Some(Box::new(move |offset| {
+            if offset == IO_BATCH as u64 {
+                entered.send(()).unwrap();
+                let _ = gate.lock().unwrap().recv_timeout(TIMEOUT);
+            }
+        }));
+        let index = Arc::new(RwLock::new(SparseIndex::new(1024)));
+        let worker = thread::spawn({
+            let (source, plan, state) = (source.clone(), plan.clone(), state.clone());
+            move || run_search(source, index, launch, plan, 0, Arc::new(control), state)
+        });
+        paused.recv_timeout(TIMEOUT).unwrap();
+        let deadline = std::time::Instant::now() + TIMEOUT;
+        while state.lock().unwrap().bitmap.rows() < rows_per_block {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "first block did not publish"
+            );
+            thread::sleep(Duration::from_millis(1));
+        }
+        {
+            let state = state.lock().unwrap();
+            assert_eq!(state.bitmap.rows(), rows_per_block);
+            assert_eq!(state.bitmap.get(64), Some(false));
+            assert_eq!(state.bitmap.get(65), Some(false));
+            assert_eq!(state.bitmap.get(future), None);
+            assert!(!state.progress.done);
+        }
+        assert!(delta.undo());
+        update(&delta);
+        assert_eq!(state.lock().unwrap().bitmap.get(65), Some(true));
+        assert!(delta.undo());
+        assert!(delta.is_empty());
+        update(&delta);
+        assert_eq!(state.lock().unwrap().bitmap.get(64), Some(true));
+        assert!(delta.redo());
+        update(&delta);
+        assert_eq!(state.lock().unwrap().bitmap.get(64), Some(false));
+        delta.set(future, 0, "miss", "keep".into()).unwrap();
+        update(&delta);
+        delta.set(future, 1, "no", "xx".into()).unwrap();
+        update(&delta);
+        assert!(delta.undo());
+        update(&delta);
+        assert!(delta.redo());
+        update(&delta);
+        assert!(delta.undo());
+        update(&delta);
+        resume.send(()).unwrap();
+        worker.join().unwrap().unwrap();
+        let state = state.lock().unwrap();
+        assert_eq!(state.bitmap.get(future), Some(true));
+        assert_eq!(state.bitmap.get(64), Some(false));
+        assert_eq!(state.bitmap.get(65), Some(true));
+        assert_eq!(state.bitmap.count(), 2 * rows_per_block - 1);
+        assert_eq!(state.bitmap.count(), state.progress.matches);
+        assert!(state.progress.done);
+        assert!(state.hits.is_empty());
     }
 }

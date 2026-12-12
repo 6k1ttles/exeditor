@@ -70,6 +70,7 @@ pub struct DeltaBuffer {
     used_bytes: usize,
     used_history_bytes: usize,
     revision: u64,
+    last_change: Option<Cell>,
 }
 
 impl DeltaBuffer {
@@ -83,6 +84,7 @@ impl DeltaBuffer {
             used_bytes: 0,
             used_history_bytes: 0,
             revision: 0,
+            last_change: None,
         }
     }
 
@@ -230,6 +232,12 @@ impl DeltaBuffer {
         self.revision
     }
 
+    /// Cell responsible for the current revision, including undo and redo.
+    /// No-ops and rejected changes leave both revision and identity intact.
+    pub fn last_change(&self) -> Option<Cell> {
+        self.last_change
+    }
+
     fn checked_replacement(&self, cell: Cell, value: Option<&Arc<str>>) -> Option<usize> {
         let retained = self.used_bytes - entry_bytes(self.cells.get(&cell));
         retained
@@ -238,6 +246,7 @@ impl DeltaBuffer {
     }
 
     fn replace(&mut self, cell: Cell, value: Option<Arc<str>>) {
+        self.last_change = Some(cell);
         if let Some(value) = value {
             self.cells.insert(cell, value);
         } else {

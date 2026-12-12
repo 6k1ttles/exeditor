@@ -2,12 +2,12 @@
 //! identities and the same decoded predicate after applying the edit snapshot.
 
 use super::{
-    check_control, commit_export, export_file, finish, publish, publish_search, JobControl,
-    JobProgress, Matcher, SearchHit, SearchQuery, SearchState, IO_BATCH, PUBLISH_INTERVAL,
-    ROW_BATCH,
+    check_control, commit_export, export_file, finish, publish, JobControl, JobProgress, SearchHit,
+    SearchQuery, SearchState, IO_BATCH, PUBLISH_INTERVAL, ROW_BATCH,
 };
 use crate::csv::encode_record;
 use crate::delta::DeltaSnapshot;
+use crate::filter::CompiledFilter;
 use crate::records::{RecordCursor, RecordSource};
 use crate::sql::SqlTable;
 use anyhow::{Context, Result};
@@ -21,14 +21,13 @@ use std::time::Instant;
 fn walk<S: RecordSource>(
     source: &Arc<S>,
     delta: &DeltaSnapshot,
-    query: Option<SearchQuery>,
+    matcher: Option<&CompiledFilter>,
     control: &JobControl,
     status: &mut JobProgress,
     mut visit: impl FnMut(&mut JobProgress, SearchHit, Option<&[String]>) -> Result<usize>,
 ) -> Result<()> {
     check_control(control)?;
     source.validate()?;
-    let matcher = query.map(Matcher::new);
     let mut reader = source.cursor();
     let mut offset = 0;
     let mut pending = 0usize;
@@ -41,7 +40,7 @@ fn walk<S: RecordSource>(
         let fields = source
             .fields_with_edits(row, record, delta)
             .with_context(|| format!("Строка {}", row + 1))?;
-        let keep = matcher.as_ref().is_none_or(|m| m.matches(&fields));
+        let keep = matcher.is_none_or(|m| m.matches(&fields));
         status.rows += 1;
         status.matches += u64::from(keep);
         status.bytes += record.bytes.len() as u64;
@@ -61,42 +60,62 @@ fn walk<S: RecordSource>(
     source.validate()
 }
 
-/// Search an indexed table. Only retained hits are bounded, the count is exact.
+/// Search through a table-local cursor. Publish the same ordered bitmap
+/// batches as the CSV coordinator, including rechecks made during the scan.
 pub fn run_table_search<S: RecordSource>(
     source: Arc<S>,
     delta: DeltaSnapshot,
-    query: SearchQuery,
+    query: impl Into<CompiledFilter>,
     max_hits: usize,
     control: Arc<JobControl>,
     state: Arc<Mutex<SearchState>>,
 ) -> Result<()> {
-    *state.lock().unwrap_or_else(|e| e.into_inner()) = SearchState::default();
+    state
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .begin(max_hits);
+    let matcher = query.into();
     let mut status = JobProgress::default();
-    let mut hits = Vec::with_capacity(max_hits.min(ROW_BATCH));
+    let mut flags = Vec::with_capacity(ROW_BATCH);
+    let mut offsets = Vec::with_capacity(ROW_BATCH);
     let mut last_publish = Instant::now();
-    let result = walk(
+    let flush = |status: &JobProgress, flags: &mut Vec<u8>, offsets: &mut Vec<u64>| {
+        let first = status.rows - flags.len() as u64;
+        let result = state.lock().unwrap_or_else(|e| e.into_inner()).append(
+            first,
+            flags,
+            status.bytes,
+            |i| offsets[i],
+        );
+        flags.clear();
+        offsets.clear();
+        result
+    };
+    let mut result = walk(
         &source,
         &delta,
-        Some(query),
+        Some(&matcher),
         &control,
         &mut status,
         |status, position, matched| {
-            if matched.is_some() {
-                if status.matches <= max_hits as u64 {
-                    hits.push(position);
-                } else {
-                    status.truncated = true;
-                }
+            flags.push(u8::from(matched.is_some()));
+            if max_hits != 0 {
+                offsets.push(position.offset);
             }
-            if hits.len() >= ROW_BATCH || last_publish.elapsed() >= PUBLISH_INTERVAL {
-                publish_search(&state, status, &mut hits, max_hits);
+            if flags.len() == ROW_BATCH || last_publish.elapsed() >= PUBLISH_INTERVAL {
+                flush(status, &mut flags, &mut offsets)?;
                 last_publish = Instant::now();
             }
             Ok(0)
         },
     );
-    finish(&mut status, &result);
-    publish_search(&state, &status, &mut hits, max_hits);
+    if !flags.is_empty() {
+        result = result.and(flush(&status, &mut flags, &mut offsets));
+    }
+    state
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .finish(&result);
     result
 }
 
@@ -106,6 +125,26 @@ pub fn run_sql_export(
     table: Arc<SqlTable>,
     delta: DeltaSnapshot,
     query: Option<SearchQuery>,
+    destination: PathBuf,
+    control: Arc<JobControl>,
+    progress: Arc<Mutex<JobProgress>>,
+) -> Result<()> {
+    run_filtered_sql_export(
+        table,
+        delta,
+        query.map(CompiledFilter::from),
+        destination,
+        control,
+        progress,
+    )
+}
+
+/// Stream all qualifying tuples, preserving the declaration header even
+/// when no data row matches the compiled predicate.
+pub fn run_filtered_sql_export(
+    table: Arc<SqlTable>,
+    delta: DeltaSnapshot,
+    query: Option<CompiledFilter>,
     destination: PathBuf,
     control: Arc<JobControl>,
     progress: Arc<Mutex<JobProgress>>,
@@ -124,7 +163,7 @@ pub fn run_sql_export(
             walk(
                 &table,
                 &delta,
-                query,
+                query.as_ref(),
                 &control,
                 &mut status,
                 |status, _, fields| {

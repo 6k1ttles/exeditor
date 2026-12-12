@@ -1,5 +1,7 @@
+pub mod bitmap;
 pub mod csv;
 pub mod delta;
+pub mod filter;
 pub mod index;
 pub mod jobs;
 pub mod records;

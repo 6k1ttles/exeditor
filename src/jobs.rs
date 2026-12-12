@@ -1,15 +1,18 @@
 //! Cancellable jobs with a single ordered reader per background operation.
 //! CSV blocks are decoded in parallel. Export keeps a sequential writer.
 
+mod results;
 mod scan;
 mod table;
 
-pub use table::{run_sql_export, run_table_search};
+pub use results::SearchState;
+pub use table::{run_filtered_sql_export, run_sql_export, run_table_search};
 
 use crate::csv::{encode_record, UTF8_BOM};
 use crate::delta::DeltaSnapshot;
+use crate::filter::CompiledFilter;
 use crate::index::{NavigationStatus, SparseIndex};
-use crate::records::{RecordCursor, RecordRef, RecordSource, RowPosition};
+use crate::records::{RecordCursor, RecordSource, RowPosition};
 use crate::storage::{Encoding, Reader, Source};
 use anyhow::{bail, Context, Result};
 use std::fs;
@@ -144,108 +147,9 @@ pub struct SearchQuery {
 /// Search results retain the original table position through filtering.
 pub use crate::records::RowPosition as SearchHit;
 
-#[derive(Default)]
-pub struct SearchState {
-    pub progress: JobProgress,
-    pub hits: Vec<SearchHit>,
-}
-
-struct Matcher {
-    query: SearchQuery,
-    needle: String,
-}
-
-impl Matcher {
-    fn new(query: SearchQuery) -> Self {
-        let needle = if query.case_sensitive {
-            query.text.clone()
-        } else {
-            query.text.to_lowercase()
-        };
-        Self { query, needle }
-    }
-
-    fn matches(&self, fields: &[String]) -> bool {
-        if self.needle.is_empty() {
-            return true;
-        }
-        let contains = |value: &String| {
-            if self.query.case_sensitive {
-                memchr::memmem::find(value.as_bytes(), self.needle.as_bytes()).is_some()
-            } else {
-                value.to_lowercase().contains(&self.needle)
-            }
-        };
-        match self.query.column {
-            Some(column) => fields.get(column).is_some_and(contains),
-            None => fields.iter().any(contains),
-        }
-    }
-
-    /// Evaluate immutable source bytes. Plain UTF-8 rows avoid per-cell
-    /// allocations. Each lane reuses its own scratch space for ASCII folding.
-    fn matches_original(
-        &self,
-        source: &Source,
-        record: RecordRef<'_>,
-        scratch: &mut Vec<u8>,
-    ) -> Result<bool> {
-        let delimiter = source.options.delimiter;
-        if source.options.encoding == Encoding::Utf8 {
-            let bytes = if record.offset == 0 {
-                record.bytes.strip_prefix(UTF8_BOM).unwrap_or(record.bytes)
-            } else {
-                record.bytes
-            };
-            if self.plain_eligible(bytes, delimiter)? {
-                return Ok(self.matches_plain(bytes, delimiter, scratch));
-            }
-        }
-        Ok(self.matches(&source.decode(record)?))
-    }
-
-    fn matches_plain(&self, record: &[u8], delimiter: u8, scratch: &mut Vec<u8>) -> bool {
-        if self.needle.is_empty() {
-            return true;
-        }
-        if self.needle.as_bytes().contains(&delimiter) {
-            return false;
-        }
-        let Some(haystack) = self.plain_haystack(record, delimiter) else {
-            return false;
-        };
-        let exact = memchr::memmem::find(haystack, self.needle.as_bytes()).is_some();
-        if exact || self.query.case_sensitive {
-            return exact;
-        }
-        scratch.clear();
-        scratch.extend_from_slice(haystack);
-        scratch.make_ascii_lowercase();
-        memchr::memmem::find(scratch, self.needle.as_bytes()).is_some()
-    }
-
-    fn plain_eligible(&self, record: &[u8], delimiter: u8) -> Result<bool> {
-        if memchr::memchr2(b'"', b'\r', record).is_some()
-            || (!self.query.case_sensitive
-                && !self.needle.is_empty()
-                && (delimiter.is_ascii_alphabetic()
-                    || !record.is_ascii()
-                    || !self.needle.is_ascii()))
-        {
-            return Ok(false);
-        }
-        std::str::from_utf8(record).context("Некорректный UTF-8")?;
-        if memchr::memchr_iter(delimiter, record).count() >= crate::csv::MAX_FIELDS {
-            bail!("Слишком много столбцов в записи");
-        }
-        Ok(true)
-    }
-
-    fn plain_haystack<'a>(&self, record: &'a [u8], delimiter: u8) -> Option<&'a [u8]> {
-        match self.query.column {
-            Some(column) => record.split(|byte| *byte == delimiter).nth(column),
-            None => Some(record),
-        }
+impl From<SearchQuery> for CompiledFilter {
+    fn from(query: SearchQuery) -> Self {
+        Self::substring(query.text, query.column, query.case_sensitive)
     }
 }
 
@@ -366,24 +270,24 @@ fn check_control(control: &JobControl) -> Result<()> {
     Ok(())
 }
 
-/// Searches decoded cells, including an immutable snapshot of unsaved edits.
-/// The result list is bounded, but scanning and total counting continue after its cap.
+/// Search CSV with a compiled expression or a legacy substring query. The
+/// bitmap covers every row. Use zero preview hits for a live editable view.
 pub fn run_search(
     source: Arc<Source>,
     index: Arc<RwLock<SparseIndex>>,
     delta: DeltaSnapshot,
-    query: SearchQuery,
+    query: impl Into<CompiledFilter>,
     max_hits: usize,
     control: Arc<JobControl>,
     state: Arc<Mutex<SearchState>>,
 ) -> Result<()> {
-    *state.lock().unwrap_or_else(|e| e.into_inner()) = SearchState::default();
-    let mut status = JobProgress::default();
-    let mut pending_hits = Vec::with_capacity(ROW_BATCH.min(max_hits));
-    let mut retained = 0usize;
+    state
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .begin(max_hits);
     let result = (|| {
         source.validate()?;
-        let matcher = Matcher::new(query);
+        let matcher = query.into();
         let mut reader = source.reader();
         reader.set_sequential(true);
         let (building, pending) = {
@@ -396,7 +300,6 @@ pub fn run_search(
         if pending && source.version.is_none() {
             reader.hash_prefix(0, |bytes| control.checkpoint(bytes))?;
         }
-        let mut last_publish = Instant::now();
         scan::run(
             &source,
             &mut reader,
@@ -411,25 +314,14 @@ pub fn run_search(
                         .unwrap_or_else(|e| e.into_inner())
                         .observe_batch(first, &block.ends);
                 }
-                let mut hits = memchr::memchr_iter(1, &block.selected);
-                for i in hits.by_ref().take(max_hits - retained) {
-                    pending_hits.push(SearchHit {
-                        row: first.row + i as u64,
-                        offset: block.offset(i),
-                    });
-                    retained += 1;
-                    status.matches += 1;
-                }
-                // Count even after the bounded result list has filled.
-                status.matches += hits.count() as u64;
-                status.truncated = status.matches > max_hits as u64;
-                status.rows = first.row + block.ends.len() as u64;
-                status.bytes = block.offset(block.ends.len());
-                if last_publish.elapsed() >= PUBLISH_INTERVAL || pending_hits.len() >= ROW_BATCH {
-                    publish_search(&state, &status, &mut pending_hits, max_hits);
-                    last_publish = Instant::now();
-                }
-                Ok(())
+                let bytes = block.offset(block.ends.len());
+                let ends = &block.ends;
+                state.lock().unwrap_or_else(|e| e.into_inner()).append(
+                    first.row,
+                    &mut block.selected,
+                    bytes,
+                    |i| if i == 0 { first.offset } else { ends[i - 1] },
+                )
             },
         )?;
         if building {
@@ -438,29 +330,11 @@ pub fn run_search(
             source.validate()
         }
     })();
-    finish(&mut status, &result);
-    publish_search(&state, &status, &mut pending_hits, max_hits);
+    state
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .finish(&result);
     result
-}
-
-fn publish_search(
-    state: &Mutex<SearchState>,
-    status: &JobProgress,
-    hits: &mut Vec<SearchHit>,
-    max_hits: usize,
-) {
-    let mut shared = state.lock().unwrap_or_else(|e| e.into_inner());
-    let required = shared.hits.len() + hits.len();
-    if required > shared.hits.capacity() {
-        // Grow geometrically without allocating beyond the result budget.
-        let desired = required
-            .max(shared.hits.capacity().saturating_mul(2))
-            .min(max_hits);
-        let additional = desired - shared.hits.len();
-        shared.hits.reserve_exact(additional);
-    }
-    shared.hits.append(hits);
-    shared.progress = status.clone();
 }
 
 fn check_destination(destination: &Path) -> Result<()> {
@@ -513,13 +387,34 @@ pub fn run_export(
     control: Arc<JobControl>,
     progress: Arc<Mutex<JobProgress>>,
 ) -> Result<()> {
+    run_filtered_export(
+        source,
+        delta,
+        query.map(CompiledFilter::from),
+        include_header,
+        destination,
+        control,
+        progress,
+    )
+}
+
+/// Re-evaluate the exact applied plan over a fresh snapshot. A cancelled
+/// search or a partial bitmap cannot silently shorten a filtered export.
+pub fn run_filtered_export(
+    source: Arc<Source>,
+    delta: DeltaSnapshot,
+    matcher: Option<CompiledFilter>,
+    include_header: bool,
+    destination: PathBuf,
+    control: Arc<JobControl>,
+    progress: Arc<Mutex<JobProgress>>,
+) -> Result<()> {
     let mut status = JobProgress::default();
     publish(&progress, &status);
     let result = (|| {
         check_control(&control)?;
         source.validate()?;
         let mut temporary = export_file(&destination)?;
-        let matcher = query.map(Matcher::new);
         let mut reader = source.cursor();
         reader.set_sequential(true);
         let mut offset = 0;
