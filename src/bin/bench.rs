@@ -3,6 +3,7 @@ use anyhow::{bail, Context, Result};
 use exeditor::{
     index::SparseIndex,
     jobs::{run_index, run_search, IoMode, JobControl, JobProgress, SearchQuery, SearchState},
+    records::{RecordCursor, RecordSource},
     storage::{CsvOptions, Source},
 };
 use std::{
@@ -57,16 +58,15 @@ fn main() -> Result<()> {
     }));
     let lookup_ms = opening.elapsed().as_secs_f64() * 1000.0 - open_ms;
     let started = Instant::now();
-    let mut reader = source.reader();
+    let mut reader = source.cursor();
     let mut offset = 0;
     let mut preview_rows = 0;
     let mut checksum = 0usize;
     for _ in 0..128 {
-        let Some(record) = reader.next_record(offset)? else {
+        let Some(record) = reader.read_at(offset)? else {
             break;
         };
-        let fields =
-            exeditor::csv::decode_record_at(&record.bytes, &source.options, preview_rows == 0)?;
+        let fields = source.decode(record)?;
         checksum += fields.iter().map(String::len).sum::<usize>();
         offset = record.next_offset;
         preview_rows += 1;
@@ -108,7 +108,7 @@ fn main() -> Result<()> {
         }
         if index.rows() > 0 && lookups > 0 {
             let mut latencies = Vec::with_capacity(lookups.min(100_000));
-            let mut reader = source.reader();
+            let mut reader = source.cursor();
             let mut seed = 0x76543210fedcba98u64;
             for _ in 0..lookups.min(100_000) {
                 seed ^= seed << 13;
@@ -119,7 +119,7 @@ fn main() -> Result<()> {
                 let started = Instant::now();
                 loop {
                     let record = reader
-                        .next_record(offset)?
+                        .read_at(offset)?
                         .context("index points outside file")?;
                     if row == target {
                         checksum = checksum.wrapping_add(record.bytes.len());

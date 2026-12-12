@@ -11,10 +11,10 @@ use std::{
 use anyhow::{bail, Result};
 use eframe::egui::{self, Color32, RichText};
 use exeditor::{
-    csv::decode_record_at,
     delta::{DeltaBuffer, DeltaSnapshot},
     index::{NavigationStatus, SparseIndex},
     jobs::{self, IoMode, JobControl, JobProgress, SearchHit, SearchQuery, SearchState},
+    records::{RecordCursor, RecordSource},
     storage::{CsvOptions, Encoding, Source},
 };
 
@@ -55,9 +55,9 @@ struct Opened {
     page: Page,
 }
 
-#[derive(Clone)]
-struct PageRequest {
-    source: Arc<Source>,
+/// The page worker only needs table-local positions and a record codec.
+struct PageRequest<S = Source> {
+    source: Arc<S>,
     index: SharedIndex,
     start: u64,
     column: usize,
@@ -229,9 +229,9 @@ fn number(value: u64) -> String {
     out
 }
 
-fn read_page(request: PageRequest, cancelled: &AtomicBool) -> Result<Page> {
+fn read_page<S: RecordSource>(request: PageRequest<S>, cancelled: &AtomicBool) -> Result<Page> {
     request.source.validate()?;
-    let mut reader = request.source.reader();
+    let mut reader = request.source.cursor();
     let mut rows = Vec::with_capacity(PAGE_ROWS);
     let filtered = request.hits.is_some();
     let mut eof = false;
@@ -246,7 +246,7 @@ fn read_page(request: PageRequest, cancelled: &AtomicBool) -> Result<Page> {
             if cancelled.load(Ordering::Relaxed) {
                 bail!("Загрузка отменена");
             }
-            let Some(record) = reader.next_record(offset)? else {
+            let Some(record) = reader.read_at(offset)? else {
                 eof = true;
                 break;
             };
@@ -273,7 +273,7 @@ fn read_page(request: PageRequest, cancelled: &AtomicBool) -> Result<Page> {
             row = hit.row;
             offset = hit.offset;
         }
-        let Some(record) = reader.next_record(offset)? else {
+        let Some(record) = reader.read_at(offset)? else {
             eof = true;
             if !filtered {
                 request
@@ -284,7 +284,7 @@ fn read_page(request: PageRequest, cancelled: &AtomicBool) -> Result<Page> {
             }
             break;
         };
-        let fields = decode_record_at(&record.bytes, &request.source.options, row == 0)?;
+        let fields = request.source.decode(record)?;
         let column_count = fields.len();
         let (cells, truncated): (Vec<_>, Vec<_>) = fields
             .iter()
@@ -308,7 +308,7 @@ fn read_page(request: PageRequest, cancelled: &AtomicBool) -> Result<Page> {
         }
         offset = record.next_offset;
         row += 1;
-        if offset == request.source.len {
+        if offset == request.source.end_offset() {
             eof = true;
             if !filtered {
                 request
@@ -338,8 +338,10 @@ fn open_source(
     let index = Arc::new(RwLock::new(SparseIndex::open(&source)));
     let mut headings = Vec::new();
     if header {
-        if let Some(record) = source.reader().next_record(0)? {
-            headings = decode_record_at(&record.bytes, &source.options, true)?
+        let mut reader = source.cursor();
+        if let Some(record) = reader.read_at(0)? {
+            headings = source
+                .decode(record)?
                 .iter()
                 .map(|s| preview(s).0)
                 .collect();
@@ -369,30 +371,23 @@ fn open_source(
     }))
 }
 
-/// Validate the whole edited CSV record in the page worker. A valid individual
-/// cell can still overflow the record limit after CSV escaping or other edits.
-fn validate_edit(
-    source: Arc<Source>,
+/// Validate the entire prospective row, including other edits in the snapshot.
+fn validate_edit<S: RecordSource>(
+    source: Arc<S>,
     delta: DeltaSnapshot,
     edit: EditValue,
 ) -> Result<ForegroundResult> {
     source.validate()?;
-    let record = source
-        .reader()
-        .next_record(edit.offset)?
+    let mut reader = source.cursor();
+    let record = reader
+        .read_at(edit.offset)?
         .ok_or_else(|| anyhow::anyhow!("Строка больше не существует"))?;
-    let mut fields = decode_record_at(&record.bytes, &source.options, edit.row == 0)?;
-    for (&(_, column), value) in delta.range((edit.row, 0)..=(edit.row, usize::MAX)) {
-        let target = fields
-            .get_mut(column)
-            .ok_or_else(|| anyhow::anyhow!("Ячейка отсутствует в этой строке"))?;
-        *target = value.to_string();
-    }
+    let mut fields = source.fields_with_edits(edit.row, record, &delta)?;
     let target = fields
         .get_mut(edit.column)
         .ok_or_else(|| anyhow::anyhow!("Ячейка отсутствует в этой строке"))?;
     *target = edit.value.clone();
-    exeditor::csv::encode_record(&fields, &source.options)?;
+    source.validate_fields(&fields)?;
     Ok(ForegroundResult::ValidatedEdit(edit))
 }
 
@@ -895,11 +890,27 @@ impl ExeditorApp {
         };
         self.spawn_foreground(ctx, move |_| {
             source.validate()?;
-            let record = source.reader().next_record(offset)?.ok_or_else(|| anyhow::anyhow!("Строка больше не существует"))?;
-            let fields = decode_record_at(&record.bytes, &source.options, row == 0)?;
-            let original = fields.get(column).ok_or_else(|| anyhow::anyhow!("Ячейка отсутствует в этой строке"))?.clone();
-            if original.len() > MAX_EDIT_BYTES { bail!("Ячейка больше 1 МиБ. Просмотр доступен, редактирование ограничено для защиты памяти."); }
-            Ok(ForegroundResult::Edit(EditValue { row, offset, column, value: original.clone(), original }))
+            let mut reader = source.cursor();
+            let record = reader
+                .read_at(offset)?
+                .ok_or_else(|| anyhow::anyhow!("Строка больше не существует"))?;
+            let fields = source.decode(record)?;
+            let original = fields
+                .get(column)
+                .ok_or_else(|| anyhow::anyhow!("Ячейка отсутствует в этой строке"))?
+                .clone();
+            if original.len() > MAX_EDIT_BYTES {
+                bail!(
+                    "Ячейка больше 1 МиБ. Просмотр доступен, редактирование ограничено для защиты памяти."
+                );
+            }
+            Ok(ForegroundResult::Edit(EditValue {
+                row,
+                offset,
+                column,
+                value: original.clone(),
+                original,
+            }))
         });
     }
 

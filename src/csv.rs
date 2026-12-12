@@ -1,4 +1,4 @@
-//! Bounded, strict CSV record codec. Record boundaries are supplied by `Reader`.
+//! CSV record codec and table adapter. Random and parallel reads share the scanner.
 //!
 //! `decode_record` never removes a byte-order mark: U+FEFF can be legitimate data
 //! in any record. File readers should use `decode_record_at` for the first record.
@@ -6,7 +6,35 @@
 use anyhow::{bail, ensure, Context, Result};
 use memchr::{memchr, memchr2};
 
-use crate::storage::{CsvOptions, Encoding};
+use crate::records::{RecordRef, RecordSource};
+use crate::storage::{CsvOptions, Encoding, Reader, Source};
+use std::sync::Arc;
+
+pub(crate) mod scan;
+
+impl RecordSource for Source {
+    type Cursor = Reader;
+
+    fn validate(&self) -> Result<()> {
+        Source::validate(self)
+    }
+
+    fn end_offset(&self) -> u64 {
+        self.len
+    }
+
+    fn cursor(self: &Arc<Self>) -> Reader {
+        self.reader()
+    }
+
+    fn decode(&self, record: RecordRef<'_>) -> Result<Vec<String>> {
+        decode_record_at(record.bytes, &self.options, record.offset == 0)
+    }
+
+    fn validate_fields(&self, fields: &[String]) -> Result<()> {
+        encode_record(fields, &self.options).map(drop)
+    }
+}
 
 pub const MAX_FIELDS: usize = 4096;
 pub const UTF8_BOM: &[u8] = b"\xef\xbb\xbf";

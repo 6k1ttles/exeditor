@@ -3,7 +3,11 @@ use exeditor::{
     csv::decode_record_at,
     delta::DeltaBuffer,
     index::{NavigationStatus, SparseIndex},
-    jobs::{run_index, run_search, IoMode, JobControl, JobProgress, SearchQuery, SearchState},
+    jobs::{
+        run_export, run_index, run_search, IoMode, JobControl, JobProgress, SearchQuery,
+        SearchState,
+    },
+    records::{RecordCursor, RecordSource, RowPosition},
     storage::{CsvOptions, Encoding, Source, WINDOW_BYTES},
 };
 use std::fs;
@@ -288,4 +292,434 @@ fn search_finishes_map_and_matches_independent_reader_across_windows_and_groups(
         assert_eq!(state.hits.iter().map(|h| h.row).collect::<Vec<_>>(), hits);
         assert_eq!(state.progress.matches, hits.len() as u64);
     }
+}
+
+const CHUNK_BYTES: usize = 256 * 1024;
+
+fn reference_rows(data: &[u8], options: &CsvOptions) -> Vec<(RowPosition, u64, Vec<String>)> {
+    let mut reader = csv::ReaderBuilder::new()
+        .has_headers(false)
+        .flexible(true)
+        .delimiter(options.delimiter)
+        .from_reader(data);
+    let mut rows = Vec::new();
+    let mut fields = csv::ByteRecord::new();
+    let mut offset = 0;
+    while reader.read_byte_record(&mut fields).unwrap() {
+        let end = reader.position().byte() as usize;
+        // csv-core can report a CRLF record before consuming its LF.
+        let next = if end > 0 && data[end - 1] == b'\r' && data.get(end) == Some(&b'\n') {
+            end + 1
+        } else {
+            end
+        } as u64;
+        let decoded = fields
+            .iter()
+            .map(|field| match options.encoding {
+                Encoding::Utf8 => std::str::from_utf8(field).unwrap().to_owned(),
+                Encoding::Windows1251 => encoding_rs::WINDOWS_1251
+                    .decode_without_bom_handling_and_without_replacement(field)
+                    .unwrap()
+                    .into_owned(),
+            })
+            .collect();
+        rows.push((
+            RowPosition {
+                row: rows.len() as u64,
+                offset,
+            },
+            next,
+            decoded,
+        ));
+        offset = next;
+    }
+    assert_eq!(offset, data.len() as u64);
+    rows
+}
+
+#[test]
+fn parallel_search_and_borrowed_cursor_match_reference_at_chunk_and_mmap_cuts() {
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("edges.csv");
+    let cuts = [
+        ("before opening quote", "", ",", "\"two\nlines\",\r\n"),
+        ("after opening quote", "", ",\"", "two\nlines\",\r\n"),
+        ("between escaped quotes", "\"", "\"", "\"two\nlines\",\n"),
+        ("before closing quote", "\"", "", "\",\r\n"),
+        ("after closing quote", "\"", "\"", ",\r\n"),
+        ("between CR and LF", "\"", "\"\r", "\n"),
+        ("inside multiline field", "\"a\r\n", "\n", "two\nlines\",\n"),
+    ];
+    for (encoding, bom) in [
+        (Encoding::Utf8, false),
+        (Encoding::Utf8, true),
+        (Encoding::Windows1251, false),
+    ] {
+        for boundary in [CHUNK_BYTES, WINDOW_BYTES] {
+            let mut cases = cuts
+                .iter()
+                .map(|&(label, start, left, right)| {
+                    (
+                        label,
+                        start.as_bytes().to_vec(),
+                        left.as_bytes().to_vec(),
+                        right.as_bytes().to_vec(),
+                    )
+                })
+                .collect::<Vec<_>>();
+            if encoding == Encoding::Utf8 {
+                let cyrillic = "Ж".as_bytes();
+                let right = [&cyrillic[1..], b"\nend\",\n"].concat();
+                cases.push((
+                    "inside UTF-8 scalar",
+                    b"\"".to_vec(),
+                    cyrillic[..1].into(),
+                    right,
+                ));
+            }
+            for (cut, start, left, right) in cases {
+                let mut data = Vec::new();
+                if bom {
+                    data.extend_from_slice(b"\xef\xbb\xbf");
+                }
+                data.extend_from_slice(b"\"head\",tag\r\nold,hit\n");
+                let row_start = data.len();
+                let edge = if boundary == CHUNK_BYTES {
+                    // The framer first returns the prefix above, then reads a chunk from here.
+                    row_start + CHUNK_BYTES
+                } else {
+                    WINDOW_BYTES
+                };
+                data.extend(start);
+                data.resize(edge - left.len(), b'x');
+                data.extend(left);
+                assert_eq!(data.len(), edge);
+                if cut == "inside multiline field" {
+                    for _ in 0..3 {
+                        data.resize(data.len() + CHUNK_BYTES - 1, b'y');
+                        data.push(b'\n');
+                    }
+                }
+                data.extend(right);
+                let final_row = if encoding == Encoding::Utf8 {
+                    "\u{feff}Москва,последняя"
+                } else {
+                    "Москва,последняя"
+                };
+                data.extend(encode(final_row, encoding));
+                fs::write(&path, &data).unwrap();
+                let options = CsvOptions {
+                    encoding,
+                    max_record_bytes: if cut == "between CR and LF" {
+                        edge - row_start - 1
+                    } else {
+                        WINDOW_BYTES + 4 * CHUNK_BYTES
+                    },
+                    ..Default::default()
+                };
+                let reference = reference_rows(&data, &options);
+                assert_eq!(reference.len(), 4, "{cut}, {edge}, {encoding:?}");
+                let source = Source::open(&path, options).unwrap();
+                let mut cursor = source.cursor();
+                let state = Arc::new(Mutex::new(SearchState::default()));
+                run_search(
+                    source.clone(),
+                    Arc::new(RwLock::new(SparseIndex::new(4))),
+                    Default::default(),
+                    SearchQuery {
+                        text: String::new(),
+                        column: None,
+                        case_sensitive: true,
+                    },
+                    reference.len(),
+                    Arc::new(JobControl::new(IoMode::Fast)),
+                    state.clone(),
+                )
+                .unwrap_or_else(|error| panic!("{cut}, {edge}, {encoding:?}: {error:#}"));
+                let state = state.lock().unwrap();
+                assert_eq!(state.progress.matches, 4);
+                assert_eq!(state.hits.len(), reference.len());
+                let mut next = 0;
+                for (hit, (pos, expected_next, fields)) in state.hits.iter().zip(reference) {
+                    assert_eq!(*hit, pos, "{cut}, {edge}, {encoding:?}");
+                    let record = cursor.read_at(next).unwrap().unwrap();
+                    assert_eq!(
+                        (record.offset, record.next_offset),
+                        (pos.offset, expected_next)
+                    );
+                    assert_eq!(source.decode(record).unwrap(), fields);
+                    next = record.next_offset;
+                }
+                assert_eq!(next, source.end_offset());
+                assert!(cursor.read_at(next).unwrap().is_none());
+            }
+        }
+    }
+}
+
+#[test]
+fn parallel_search_keeps_blank_rows_and_enforces_csv_limits() {
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("limits.csv");
+    let mut prefix = b"a\tb\nc\td\r\n".repeat(CHUNK_BYTES / 9);
+    prefix.extend_from_slice(b"\r\n\n\t\t\n");
+    let records = [
+        (b"\"123456\"\r\n".as_slice(), None),
+        (b"12345678".as_slice(), None),
+        (b"123456789\n".as_slice(), Some("превышает лимит")),
+        (b"\"12345\n".as_slice(), Some("Незакрытая кавычка")),
+        (b"\"a\"bad\n".as_slice(), Some("Недопустимый символ")),
+        (b"a\"b\n".as_slice(), Some("Кавычка внутри")),
+        (b"a\t\xd0\n".as_slice(), Some("Некорректный UTF-8")),
+    ];
+    for (last, expected_error) in records {
+        fs::write(&path, [&prefix, last].concat()).unwrap();
+        let source = Source::open(
+            &path,
+            CsvOptions {
+                delimiter: b'\t',
+                max_record_bytes: 8,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let index = Arc::new(RwLock::new(SparseIndex::open(&source)));
+        let state = Arc::new(Mutex::new(SearchState::default()));
+        let result = run_search(
+            source.clone(),
+            index.clone(),
+            Default::default(),
+            SearchQuery {
+                text: String::new(),
+                column: None,
+                case_sensitive: true,
+            },
+            usize::MAX,
+            Arc::new(JobControl::new(IoMode::Fast)),
+            state.clone(),
+        );
+        if let Some(expected) = expected_error {
+            let error = result.unwrap_err();
+            assert!(format!("{error:#}").contains(expected), "{error:#}");
+            assert!(!index.read().unwrap().complete());
+            assert!(state.lock().unwrap().progress.error.is_some());
+            continue;
+        }
+        result.unwrap();
+        let rows = (CHUNK_BYTES / 9) * 2;
+        let state = state.lock().unwrap();
+        assert_eq!(state.hits.len(), rows + 4);
+        let blank_offset = prefix.len() as u64 - 6;
+        let mut cursor = source.cursor();
+        for (i, (offset, fields)) in [
+            (blank_offset, vec![""]),
+            (blank_offset + 2, vec![""]),
+            (blank_offset + 3, vec!["", "", ""]),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            assert_eq!(
+                state.hits[rows + i],
+                RowPosition {
+                    row: (rows + i) as u64,
+                    offset
+                }
+            );
+            assert_eq!(
+                source
+                    .decode(cursor.read_at(offset).unwrap().unwrap())
+                    .unwrap(),
+                fields
+            );
+        }
+        let last = cursor.read_at(prefix.len() as u64).unwrap().unwrap();
+        assert_eq!(last.next_offset, source.end_offset());
+        assert_eq!(last.bytes.len(), 8);
+    }
+}
+
+#[test]
+fn edited_boundary_rows_keep_their_positions_through_index_search_and_export() {
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("edits.csv");
+    let width = 256;
+    let boundary = CHUNK_BYTES / width;
+    let count = 3 * boundary;
+    let mut data = Vec::new();
+    for row in 0..count {
+        let value = match row {
+            0 => "heading",
+            r if r == boundary - 1 || r == boundary + 1 => "hit",
+            r if r == 2 * boundary => "HIT",
+            _ => "cold",
+        };
+        let line = format!("{row:04},{value},");
+        data.extend_from_slice(line.as_bytes());
+        let newline: &[u8] = if row + 1 == count {
+            b""
+        } else if row % 2 == 0 {
+            b"\r\n"
+        } else {
+            b"\n"
+        };
+        data.resize((row + 1) * width - newline.len(), b'x');
+        data.extend_from_slice(newline);
+    }
+    fs::write(&path, &data).unwrap();
+    let options = CsvOptions::default();
+    let reference = reference_rows(&data, &options);
+    let source = Source::open(&path, options.clone()).unwrap();
+    let control = || Arc::new(JobControl::new(IoMode::Fast));
+    let index = Arc::new(RwLock::new(SparseIndex::new(3)));
+    let mut cursor = source.cursor();
+    let mut next = 0;
+    for row in 0..129 {
+        let record = cursor.read_at(next).unwrap().unwrap();
+        index
+            .write()
+            .unwrap()
+            .observe(row, record.offset, record.next_offset);
+        next = record.next_offset;
+    }
+    assert_eq!(next, 129 * width as u64);
+    run_index(source.clone(), index.clone(), control(), Arc::default()).unwrap();
+    let check_map = |index: &SparseIndex, stride: u64| {
+        assert!(index.complete());
+        assert_eq!(index.rows(), count as u64);
+        assert_eq!(index.scanned_bytes(), data.len() as u64);
+        assert_eq!(index.stride(), stride);
+        for (pos, _, _) in &reference {
+            let anchor = pos.row / stride * stride;
+            assert_eq!(
+                index.anchor(pos.row),
+                (anchor, reference[anchor as usize].0.offset)
+            );
+        }
+    };
+    check_map(&index.read().unwrap(), boundary as u64);
+    assert!(index.read().unwrap().memory_bytes() <= 3 * size_of::<u64>());
+
+    let mut delta = DeltaBuffer::new(4096, 4096);
+    let mut expected = Vec::new();
+    for (row, column, value) in [
+        (boundary - 1, 1, "gone"),
+        (boundary, 1, "HiT, edited"),
+        (boundary, 2, "line 1\r\nline \"2\""),
+        (2 * boundary - 1, 2, "also a hit"),
+    ] {
+        delta
+            .set(row as u64, column, &reference[row].2[column], value.into())
+            .unwrap();
+    }
+    let snapshot = delta.snapshot();
+    for (pos, _, original) in &reference {
+        let mut fields = original.clone();
+        for (&(_, col), value) in snapshot.range((pos.row, 0)..=(pos.row, usize::MAX)) {
+            fields[col] = value.to_string();
+        }
+        if fields
+            .iter()
+            .any(|field| field.to_lowercase().contains("hit"))
+        {
+            expected.push((*pos, fields));
+        }
+    }
+    assert_eq!(
+        expected
+            .iter()
+            .map(|(pos, _)| pos.row as usize)
+            .collect::<Vec<_>>(),
+        [boundary, boundary + 1, 2 * boundary - 1, 2 * boundary]
+    );
+
+    let query = SearchQuery {
+        text: "hit".into(),
+        column: None,
+        case_sensitive: false,
+    };
+    let persistent = Arc::new(RwLock::new(SparseIndex::open(&source)));
+    for cap in [2, 0, expected.len()] {
+        let state = Arc::new(Mutex::new(SearchState::default()));
+        run_search(
+            source.clone(),
+            persistent.clone(),
+            snapshot.clone(),
+            query.clone(),
+            cap,
+            control(),
+            state.clone(),
+        )
+        .unwrap();
+        let state = state.lock().unwrap();
+        assert!(state.progress.done);
+        assert_eq!(state.progress.rows, count as u64);
+        assert_eq!(state.progress.bytes, data.len() as u64);
+        assert_eq!(state.progress.matches, expected.len() as u64);
+        assert_eq!(state.progress.truncated, cap < expected.len());
+        assert!(state
+            .hits
+            .iter()
+            .copied()
+            .eq(expected.iter().take(cap).map(|(pos, _)| *pos)));
+    }
+    assert_eq!(
+        persistent.read().unwrap().navigation(),
+        NavigationStatus::Saved
+    );
+    check_map(&persistent.read().unwrap(), 256);
+    assert!(sidecar(temp.path()).is_file());
+
+    // Read a filtered/reordered selection with independent cursors and original ordinals.
+    let mut other = source.cursor();
+    let header = other.read_at(0).unwrap().unwrap();
+    for (pos, fields) in expected.iter().rev() {
+        let record = cursor.read_at(pos.offset).unwrap().unwrap();
+        assert_eq!(record.offset, pos.offset);
+        let actual = source
+            .fields_with_edits(pos.row, record, &snapshot)
+            .unwrap();
+        assert_eq!(&actual, fields);
+        source.validate_fields(&actual).unwrap();
+    }
+    assert_eq!(source.decode(header).unwrap(), reference[0].2);
+
+    let destination = temp.path().join("filtered.csv");
+    let progress = Arc::<Mutex<JobProgress>>::default();
+    run_export(
+        source.clone(),
+        snapshot,
+        Some(query),
+        true,
+        destination.clone(),
+        control(),
+        progress.clone(),
+    )
+    .unwrap();
+    let exported_bytes = fs::read(destination).unwrap();
+    let exported = reference_rows(&exported_bytes, &options);
+    let selected =
+        std::iter::once(&reference[0].2).chain(expected.iter().map(|(_, fields)| fields));
+    assert!(exported.iter().map(|(_, _, fields)| fields).eq(selected));
+    let progress = progress.lock().unwrap();
+    assert_eq!(progress.matches, (expected.len() + 1) as u64);
+    assert!(progress.done);
+    for (out, source_row) in exported
+        .iter()
+        .zip(std::iter::once(0).chain(expected.iter().map(|(pos, _)| pos.row)))
+    {
+        let (original, end, _) = &reference[source_row as usize];
+        let expected_span = &data[original.offset as usize..*end as usize];
+        let actual_span = &exported_bytes[out.0.offset as usize..out.1 as usize];
+        let newline = |span: &[u8]| if span.ends_with(b"\r\n") { 2 } else { 1 };
+        assert_eq!(newline(actual_span), newline(expected_span));
+        if [0, boundary + 1, 2 * boundary].contains(&(source_row as usize)) {
+            assert_eq!(actual_span, expected_span);
+        }
+    }
+    drop((source, cursor, other));
+    let reopened = Source::open(&path, options).unwrap();
+    let restored = build(&reopened);
+    assert_hit(&restored);
+    check_map(&restored, 256);
 }

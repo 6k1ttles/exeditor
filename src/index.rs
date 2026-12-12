@@ -1,5 +1,6 @@
 //! A bounded sparse index of logical CSV record boundaries.
 
+use crate::records::RowPosition;
 use crate::storage::Source;
 
 mod navigation;
@@ -84,38 +85,54 @@ impl SparseIndex {
     /// is harmless (a search may rescan the beginning). Gaps are deliberately
     /// ignored rather than pretending the intervening rows were indexed.
     pub fn observe(&mut self, row: u64, offset: u64, next_offset: u64) {
-        if self.complete || row != self.rows || next_offset <= offset {
+        if row == self.rows && next_offset > offset {
+            self.observe_batch(RowPosition { row, offset }, &[next_offset]);
+        }
+    }
+
+    /// Append the validated end offsets of an ordered batch. Foreground reads
+    /// and a restarted search can overlap the known prefix. Check the join,
+    /// then visit only anchor rows, even for millions of short records.
+    pub(crate) fn observe_batch(&mut self, first: RowPosition, ends: &[u64]) {
+        let end_row = first.row + ends.len() as u64;
+        if self.complete || self.rows < first.row || self.rows >= end_row {
             return;
         }
-        if self.rows > 0 && offset != self.scanned_bytes {
+        let offset_at = |row: u64| {
+            if row == first.row {
+                first.offset
+            } else {
+                ends[(row - first.row - 1) as usize]
+            }
+        };
+        if offset_at(self.rows) != self.scanned_bytes {
             return;
         }
-        if self.rows == 0 && offset != 0 {
-            return;
-        }
-        if row.is_multiple_of(self.stride) {
-            if self.anchors.len() >= self.max_entries {
+        let mut row = self.rows.next_multiple_of(self.stride);
+        while row < end_row {
+            if self.anchors.len() == self.max_entries {
                 self.stride = self.stride.saturating_mul(2);
                 let keep = self.anchors.len().div_ceil(2);
                 for i in 1..keep {
                     self.anchors[i] = self.anchors[2 * i];
                 }
                 self.anchors.truncate(keep);
-            }
-            if row.is_multiple_of(self.stride) {
-                if self.anchors.len() == self.anchors.capacity() {
-                    let additional = self
-                        .anchors
-                        .capacity()
-                        .max(4)
-                        .min(self.max_entries - self.anchors.capacity());
-                    self.anchors.reserve_exact(additional);
+                // Odd capacities can skip the candidate that triggered compaction.
+                row = row.next_multiple_of(self.stride);
+                if row >= end_row {
+                    break;
                 }
-                self.anchors.push(offset);
             }
+            if self.anchors.len() == self.anchors.capacity() {
+                let capacity = self.anchors.capacity();
+                let additional = capacity.max(4).min(self.max_entries - capacity);
+                self.anchors.reserve_exact(additional);
+            }
+            self.anchors.push(offset_at(row));
+            row += self.stride;
         }
-        self.rows = row.saturating_add(1);
-        self.scanned_bytes = next_offset;
+        self.rows = end_row;
+        self.scanned_bytes = ends[ends.len() - 1];
     }
 
     pub fn finish(&mut self) {

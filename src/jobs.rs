@@ -1,9 +1,12 @@
-//! Sequential, cancellable jobs. Each function publishes its final status, including errors.
-//! The UI must run at most one background job at a time; foreground page reads stay separate.
+//! Cancellable jobs with a single ordered reader per background operation.
+//! CSV blocks are decoded in parallel. Export keeps a sequential writer.
 
-use crate::csv::{decode_record_at, encode_record};
+mod scan;
+
+use crate::csv::{encode_record, UTF8_BOM};
 use crate::delta::DeltaSnapshot;
 use crate::index::{NavigationStatus, SparseIndex};
+use crate::records::{RecordCursor, RecordRef, RecordSource, RowPosition};
 use crate::storage::{Encoding, Reader, Source};
 use anyhow::{bail, Context, Result};
 use std::fs;
@@ -35,6 +38,8 @@ pub struct JobControl {
     paused: AtomicBool,
     mode: AtomicU8,
     clock: Mutex<Instant>,
+    #[cfg(test)]
+    after_block_parse: Option<Box<dyn Fn(u64) + Send + Sync>>,
 }
 
 impl JobControl {
@@ -44,6 +49,8 @@ impl JobControl {
             paused: AtomicBool::new(false),
             mode: AtomicU8::new(mode as u8),
             clock: Mutex::new(Instant::now()),
+            #[cfg(test)]
+            after_block_parse: None,
         }
     }
 
@@ -131,11 +138,8 @@ pub struct SearchQuery {
     pub case_sensitive: bool,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct SearchHit {
-    pub row: u64,
-    pub offset: u64,
-}
+/// Search results retain the original table position through filtering.
+pub use crate::records::RowPosition as SearchHit;
 
 #[derive(Default)]
 pub struct SearchState {
@@ -175,58 +179,46 @@ impl Matcher {
         }
     }
 
-    /// Common unquoted UTF-8 rows need no per-cell allocations. ASCII case
-    /// folding reuses the owned record buffer; mapped source bytes stay read-only.
-    /// Quoted, edited and non-ASCII case-insensitive rows use the full decoder.
-    fn matches_plain_utf8(&self, record: &mut [u8], delimiter: u8) -> Result<Option<bool>> {
-        if !self.plain_eligible(record, delimiter)? {
-            return Ok(None);
+    /// Evaluate immutable source bytes. Plain UTF-8 rows avoid per-cell
+    /// allocations. Each lane reuses its own scratch space for ASCII folding.
+    fn matches_original(
+        &self,
+        source: &Source,
+        record: RecordRef<'_>,
+        scratch: &mut Vec<u8>,
+    ) -> Result<bool> {
+        let delimiter = source.options.delimiter;
+        if source.options.encoding == Encoding::Utf8 {
+            let bytes = if record.offset == 0 {
+                record.bytes.strip_prefix(UTF8_BOM).unwrap_or(record.bytes)
+            } else {
+                record.bytes
+            };
+            if self.plain_eligible(bytes, delimiter)? {
+                return Ok(self.matches_plain(bytes, delimiter, scratch));
+            }
         }
-        if self.needle.is_empty() {
-            return Ok(Some(true));
-        }
-        if self.needle.as_bytes().contains(&delimiter) {
-            return Ok(Some(false));
-        }
-        if !self.query.case_sensitive {
-            record.make_ascii_lowercase();
-        }
-        Ok(Some(self.plain_haystack(record, delimiter).is_some_and(
-            |haystack| memchr::memmem::find(haystack, self.needle.as_bytes()).is_some(),
-        )))
+        Ok(self.matches(&source.decode(record)?))
     }
 
-    /// Export keeps the exact original record bytes. Reuse one scratch buffer
-    /// only when ASCII case folding is necessary; its size never exceeds the
-    /// configured record bound and it is retained for the next record.
-    fn matches_plain_utf8_preserving(
-        &self,
-        record: &[u8],
-        delimiter: u8,
-        scratch: &mut Vec<u8>,
-    ) -> Result<Option<bool>> {
-        if !self.plain_eligible(record, delimiter)? {
-            return Ok(None);
-        }
+    fn matches_plain(&self, record: &[u8], delimiter: u8, scratch: &mut Vec<u8>) -> bool {
         if self.needle.is_empty() {
-            return Ok(Some(true));
+            return true;
         }
         if self.needle.as_bytes().contains(&delimiter) {
-            return Ok(Some(false));
+            return false;
         }
         let Some(haystack) = self.plain_haystack(record, delimiter) else {
-            return Ok(Some(false));
+            return false;
         };
-        let exact_match = memchr::memmem::find(haystack, self.needle.as_bytes()).is_some();
-        if exact_match || self.query.case_sensitive {
-            return Ok(Some(exact_match));
+        let exact = memchr::memmem::find(haystack, self.needle.as_bytes()).is_some();
+        if exact || self.query.case_sensitive {
+            return exact;
         }
         scratch.clear();
         scratch.extend_from_slice(haystack);
         scratch.make_ascii_lowercase();
-        Ok(Some(
-            memchr::memmem::find(scratch, self.needle.as_bytes()).is_some(),
-        ))
+        memchr::memmem::find(scratch, self.needle.as_bytes()).is_some()
     }
 
     fn plain_eligible(&self, record: &[u8], delimiter: u8) -> Result<bool> {
@@ -254,16 +246,6 @@ impl Matcher {
     }
 }
 
-fn apply_delta(fields: &mut [String], row: u64, delta: &DeltaSnapshot) -> Result<()> {
-    for (&(_, column), value) in delta.range((row, 0)..=(row, usize::MAX)) {
-        let cell = fields
-            .get_mut(column)
-            .with_context(|| format!("Нет столбца {} в строке {}", column + 1, row + 1))?;
-        *cell = value.to_string();
-    }
-    Ok(())
-}
-
 fn has_delta(delta: &DeltaSnapshot, row: u64) -> bool {
     delta.range((row, 0)..=(row, usize::MAX)).next().is_some()
 }
@@ -275,33 +257,6 @@ fn finish(progress: &mut JobProgress, result: &Result<()>) {
 
 fn publish(target: &Mutex<JobProgress>, value: &JobProgress) {
     *target.lock().unwrap_or_else(|e| e.into_inner()) = value.clone();
-}
-
-/// Batches index writes, keeping the foreground page worker's lock waits short.
-struct IndexBatch {
-    entries: Vec<(u64, u64, u64)>,
-}
-
-impl IndexBatch {
-    fn new() -> Self {
-        Self {
-            entries: Vec::with_capacity(ROW_BATCH),
-        }
-    }
-
-    fn push(&mut self, row: u64, offset: u64, next_offset: u64) {
-        self.entries.push((row, offset, next_offset));
-    }
-
-    fn flush(&mut self, index: &RwLock<SparseIndex>) {
-        if self.entries.is_empty() {
-            return;
-        }
-        let mut index = index.write().unwrap_or_else(|e| e.into_inner());
-        for (row, offset, next_offset) in self.entries.drain(..) {
-            index.observe(row, offset, next_offset);
-        }
-    }
 }
 
 /// Publish only a contiguous, complete map. Persistence is best effort, since
@@ -342,11 +297,10 @@ pub fn run_index(
 ) -> Result<()> {
     let mut status = JobProgress::default();
     publish(&progress, &status);
-    let mut batch = IndexBatch::new();
     let result = (|| {
         source.validate()?;
         check_control(&control)?;
-        let (mut row, mut offset, pending) = {
+        let (row, offset, pending) = {
             let current = index.read().unwrap_or_else(|e| e.into_inner());
             (
                 current.rows(),
@@ -374,36 +328,29 @@ pub fn run_index(
         if pending && source.version.is_none() {
             reader.hash_prefix(offset, |bytes| control.checkpoint(bytes))?;
         }
-        let mut record = Vec::new();
-        let mut pending_bytes = 0;
         let mut last_publish = Instant::now();
-        loop {
-            check_control(&control)?;
-            let Some((_, next_offset)) = reader.next_record_into(offset, &mut record)? else {
-                break;
-            };
-            batch.push(row, offset, next_offset);
-            pending_bytes += (next_offset - offset) as usize;
-            offset = next_offset;
-            row += 1;
-            status.rows = row;
-            status.bytes = offset;
-            if pending_bytes >= IO_BATCH || batch.entries.len() >= ROW_BATCH {
-                batch.flush(&index);
-                control.checkpoint(pending_bytes)?;
-                pending_bytes = 0;
-            }
-            if last_publish.elapsed() >= PUBLISH_INTERVAL {
-                batch.flush(&index);
-                publish(&progress, &status);
-                last_publish = Instant::now();
-            }
-        }
-        control.checkpoint(pending_bytes)?;
-        batch.flush(&index);
+        scan::run(
+            &source,
+            &mut reader,
+            &control,
+            RowPosition { row, offset },
+            None,
+            |first, block| {
+                index
+                    .write()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .observe_batch(first, &block.ends);
+                status.rows = first.row + block.ends.len() as u64;
+                status.bytes = block.offset(block.ends.len());
+                if last_publish.elapsed() >= PUBLISH_INTERVAL {
+                    publish(&progress, &status);
+                    last_publish = Instant::now();
+                }
+                Ok(())
+            },
+        )?;
         finish_index(&source, &index, &reader, &control)
     })();
-    batch.flush(&index);
     finish(&mut status, &result);
     publish(&progress, &status);
     result
@@ -429,7 +376,6 @@ pub fn run_search(
 ) -> Result<()> {
     *state.lock().unwrap_or_else(|e| e.into_inner()) = SearchState::default();
     let mut status = JobProgress::default();
-    let mut batch = IndexBatch::new();
     let mut pending_hits = Vec::with_capacity(ROW_BATCH.min(max_hits));
     let mut retained = 0usize;
     let result = (|| {
@@ -447,72 +393,48 @@ pub fn run_search(
         if pending && source.version.is_none() {
             reader.hash_prefix(0, |bytes| control.checkpoint(bytes))?;
         }
-        let mut record = Vec::new();
-        let mut offset = 0;
-        let mut row = 0;
-        let mut pending_bytes = 0;
         let mut last_publish = Instant::now();
-        loop {
-            check_control(&control)?;
-            let Some((_, next_offset)) = reader.next_record_into(offset, &mut record)? else {
-                break;
-            };
-            let plain_match =
-                if source.options.encoding == Encoding::Utf8 && !has_delta(&delta, row) {
-                    let bytes = if row == 0 && record.starts_with(b"\xef\xbb\xbf") {
-                        &mut record[3..]
-                    } else {
-                        &mut record[..]
-                    };
-                    matcher.matches_plain_utf8(bytes, source.options.delimiter)?
-                } else {
-                    None
-                };
-            let matches = if let Some(matches) = plain_match {
-                matches
-            } else {
-                let mut fields = decode_record_at(&record, &source.options, row == 0)
-                    .with_context(|| format!("Строка {}", row + 1))?;
-                apply_delta(&mut fields, row, &delta)?;
-                matcher.matches(&fields)
-            };
-            if matches {
-                status.matches += 1;
-                if retained < max_hits {
-                    pending_hits.push(SearchHit { row, offset });
-                    retained += 1;
-                } else {
-                    status.truncated = true;
+        scan::run(
+            &source,
+            &mut reader,
+            &control,
+            RowPosition::default(),
+            Some(&matcher),
+            |first, block| {
+                block.overlay(first.row, &source, &matcher, &delta, &control)?;
+                if building {
+                    index
+                        .write()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .observe_batch(first, &block.ends);
                 }
-            }
-            if building {
-                batch.push(row, offset, next_offset);
-            }
-            pending_bytes += (next_offset - offset) as usize;
-            offset = next_offset;
-            row += 1;
-            status.rows = row;
-            status.bytes = offset;
-            if pending_bytes >= IO_BATCH || batch.entries.len() >= ROW_BATCH {
-                batch.flush(&index);
-                control.checkpoint(pending_bytes)?;
-                pending_bytes = 0;
-            }
-            if last_publish.elapsed() >= PUBLISH_INTERVAL || pending_hits.len() >= ROW_BATCH {
-                batch.flush(&index);
-                publish_search(&state, &status, &mut pending_hits, max_hits);
-                last_publish = Instant::now();
-            }
-        }
-        control.checkpoint(pending_bytes)?;
-        batch.flush(&index);
+                let mut hits = memchr::memchr_iter(1, &block.selected);
+                for i in hits.by_ref().take(max_hits - retained) {
+                    pending_hits.push(SearchHit {
+                        row: first.row + i as u64,
+                        offset: block.offset(i),
+                    });
+                    retained += 1;
+                    status.matches += 1;
+                }
+                // Count even after the bounded result list has filled.
+                status.matches += hits.count() as u64;
+                status.truncated = status.matches > max_hits as u64;
+                status.rows = first.row + block.ends.len() as u64;
+                status.bytes = block.offset(block.ends.len());
+                if last_publish.elapsed() >= PUBLISH_INTERVAL || pending_hits.len() >= ROW_BATCH {
+                    publish_search(&state, &status, &mut pending_hits, max_hits);
+                    last_publish = Instant::now();
+                }
+                Ok(())
+            },
+        )?;
         if building {
             finish_index(&source, &index, &reader, &control)
         } else {
             source.validate()
         }
     })();
-    batch.flush(&index);
     finish(&mut status, &result);
     publish_search(&state, &status, &mut pending_hits, max_hits);
     result
@@ -573,9 +495,8 @@ pub fn run_export(
             .tempfile_in(parent)
             .context("Не удалось создать временный файл экспорта")?;
         let matcher = query.map(Matcher::new);
-        let mut reader = source.reader();
+        let mut reader = source.cursor();
         reader.set_sequential(true);
-        let mut record = Vec::new();
         let mut offset = 0;
         let mut row = 0;
         let mut pending_bytes = 0usize;
@@ -586,70 +507,54 @@ pub fn run_export(
             let mut writer = BufWriter::with_capacity(IO_BATCH, temporary.as_file_mut());
             loop {
                 check_control(&control)?;
-                let Some((_, next_offset)) = reader.next_record_into(offset, &mut record)? else {
+                let Some(record) = reader.read_at(offset)? else {
                     break;
                 };
-                let bom = row == 0
-                    && source.options.encoding == Encoding::Utf8
-                    && record.starts_with(b"\xef\xbb\xbf");
+                let next_offset = record.next_offset;
+                let starts_with_bom =
+                    source.options.encoding == Encoding::Utf8 && record.bytes.starts_with(UTF8_BOM);
+                let bom = row == 0 && starts_with_bom;
                 if bom {
-                    writer.write_all(b"\xef\xbb\xbf")?;
-                    pending_bytes += 3;
+                    writer.write_all(UTF8_BOM)?;
+                    pending_bytes += UTF8_BOM.len();
                     wrote_bom = true;
                 }
-                let changed = has_delta(&delta, row);
-                // A later raw record can contain a literal U+FEFF as its first
-                // cell character. If filtering moves it to byte zero, preserve
-                // that character by encoding the first field with quotes.
-                let protect_initial_bom = status.matches == 0
-                    && !wrote_bom
-                    && !bom
-                    && source.options.encoding == Encoding::Utf8
-                    && record.starts_with(b"\xef\xbb\xbf");
-                let mut fields = if changed || protect_initial_bom {
-                    let mut fields = decode_record_at(&record, &source.options, row == 0)
-                        .with_context(|| format!("Строка {}", row + 1))?;
-                    apply_delta(&mut fields, row, &delta)?;
-                    Some(fields)
+                // A filtered record moved to byte zero may begin with a
+                // literal U+FEFF. Quote the field so it survives reopening.
+                let protect_initial_bom = status.matches == 0 && !wrote_bom && starts_with_bom;
+                let fields = if has_delta(&delta, row) || protect_initial_bom {
+                    Some(
+                        source
+                            .fields_with_edits(row, record, &delta)
+                            .with_context(|| format!("Строка {}", row + 1))?,
+                    )
                 } else {
                     None
                 };
                 let keep = if row == 0 && include_header {
                     true
                 } else if let Some(matcher) = &matcher {
-                    let plain_match =
-                        if fields.is_none() && source.options.encoding == Encoding::Utf8 {
-                            let raw = if bom { &record[3..] } else { &record };
-                            matcher.matches_plain_utf8_preserving(
-                                raw,
-                                source.options.delimiter,
-                                &mut match_scratch,
-                            )?
-                        } else {
-                            None
-                        };
-                    if let Some(matches) = plain_match {
-                        matches
-                    } else {
-                        if fields.is_none() {
-                            fields = Some(
-                                decode_record_at(&record, &source.options, row == 0)
-                                    .with_context(|| format!("Строка {}", row + 1))?,
-                            );
-                        }
-                        matcher.matches(fields.as_ref().expect("filtered row was decoded"))
+                    match &fields {
+                        Some(values) => matcher.matches(values),
+                        None => matcher
+                            .matches_original(&source, record, &mut match_scratch)
+                            .with_context(|| format!("Строка {}", row + 1))?,
                     }
                 } else {
                     true
                 };
                 if keep {
-                    let newline_len = next_offset - offset - record.len() as u64;
-                    if changed || protect_initial_bom {
-                        let encoded = encode_record(fields.as_ref().unwrap(), &source.options)?;
+                    let newline_len = next_offset - offset - record.bytes.len() as u64;
+                    if let Some(fields) = fields {
+                        let encoded = encode_record(&fields, &source.options)?;
                         writer.write_all(&encoded)?;
                         pending_bytes = pending_bytes.saturating_add(encoded.len());
                     } else {
-                        let raw = if bom { &record[3..] } else { &record };
+                        let raw = if bom {
+                            &record.bytes[UTF8_BOM.len()..]
+                        } else {
+                            record.bytes
+                        };
                         writer.write_all(raw)?;
                         pending_bytes = pending_bytes.saturating_add(raw.len());
                     }

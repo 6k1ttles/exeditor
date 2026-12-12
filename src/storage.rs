@@ -5,8 +5,9 @@
 //! is open: metadata checks detect normal changes, but cannot make `mmap` safe
 //! against a concurrent truncate between a check and a page fault.
 
+use crate::csv::scan::RecordScanner;
+use crate::records::{RecordCursor, RecordRef};
 use anyhow::{bail, Context, Result};
-use memchr::{memchr, memchr3};
 use memmap2::{Mmap, MmapOptions};
 use std::{
     fs::{File, Metadata, OpenOptions},
@@ -16,6 +17,9 @@ use std::{
 };
 
 mod version;
+
+/// Owned record type retained for callers of `Reader::next_record`.
+pub use crate::records::Record;
 
 pub const WINDOW_BYTES: usize = 8 * 1024 * 1024;
 pub const DEFAULT_MAX_RECORD_BYTES: usize = 8 * 1024 * 1024;
@@ -108,6 +112,7 @@ impl Source {
             map_offset: 0,
             sequential: false,
             digest: None,
+            split_record: Vec::new(),
         }
     }
 
@@ -176,29 +181,14 @@ impl Source {
     }
 }
 
-#[derive(Debug, Clone)]
-pub struct Record {
-    pub offset: u64,
-    pub next_offset: u64,
-    /// Exact bytes, including the first-record BOM if present, excluding the
-    /// final LF or CRLF. Embedded newlines inside quoted fields remain intact.
-    pub bytes: Vec<u8>,
-}
-
+/// A single bounded mapping, with scratch space only for records spanning windows.
 pub struct Reader {
     source: Arc<Source>,
     map: Option<Mmap>,
     map_offset: u64,
     sequential: bool,
     digest: Option<Box<blake3::Hasher>>,
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum FieldState {
-    Start,
-    Bare,
-    Quoted,
-    Closed,
+    split_record: Vec<u8>,
 }
 
 impl Reader {
@@ -297,163 +287,75 @@ impl Reader {
         self.map.as_ref().map_or(0, |m| m.len())
     }
 
-    /// Read one complete logical CSV record from a known record boundary.
-    /// Invalid quoting and oversized records are reported without scanning the
-    /// remainder of the file. Standalone CR is data; record endings are LF/CRLF.
-    pub fn next_record(&mut self, offset: u64) -> Result<Option<Record>> {
-        self.read_record(offset, Vec::new())
+    /// Borrow the remaining part of one mapping. Only the ordered reader
+    /// advances the file and hashes windows during parallel processing.
+    pub(crate) fn window_from(&mut self, offset: u64) -> Result<&[u8]> {
+        self.ensure_window(offset)?;
+        let local = (offset - self.map_offset) as usize;
+        Ok(&self.map.as_ref().expect("window was installed")[local..])
     }
 
-    /// Allocation-reusing variant for sequential scans. The payload is placed
-    /// in `buffer`; the returned pair contains (offset, next_offset). This keeps
-    /// the common scan path to one reusable record allocation per reader.
+    /// Read an owned logical CSV record from a known record boundary.
+    pub fn next_record(&mut self, offset: u64) -> Result<Option<Record>> {
+        Ok(self.read_at(offset)?.map(|record| Record {
+            offset,
+            next_offset: record.next_offset,
+            bytes: record.bytes.to_vec(),
+        }))
+    }
+
+    /// Reuse a caller-owned buffer. The returned offsets include the terminator.
     pub fn next_record_into(
         &mut self,
         offset: u64,
         buffer: &mut Vec<u8>,
     ) -> Result<Option<(u64, u64)>> {
-        let mut reusable = std::mem::take(buffer);
-        reusable.clear();
-        match self.read_record(offset, reusable)? {
-            Some(record) => {
-                *buffer = record.bytes;
-                Ok(Some((record.offset, record.next_offset)))
-            }
-            None => Ok(None),
-        }
+        buffer.clear();
+        let Some(record) = self.read_at(offset)? else {
+            return Ok(None);
+        };
+        buffer.extend_from_slice(record.bytes);
+        Ok(Some((offset, record.next_offset)))
     }
+}
 
-    fn read_record(&mut self, offset: u64, mut bytes: Vec<u8>) -> Result<Option<Record>> {
+impl RecordCursor for Reader {
+    /// Borrow the mapped bytes for a single-window record. Only a crossing
+    /// record needs to be copied before the reader releases the old mapping.
+    fn read_at(&mut self, offset: u64) -> Result<Option<RecordRef<'_>>> {
         if offset == self.source.len {
             return Ok(None);
         }
-        if offset > self.source.len {
-            bail!("Смещение за пределами файла");
-        }
+        let mut scanner = RecordScanner::default();
+        self.split_record.clear();
         let mut position = offset;
-        let mut state = FieldState::Start;
-        let mut pending_cr_after_quote = false;
-        let max_bytes = self.source.options.max_record_bytes;
-        let delimiter = self.source.options.delimiter;
-
-        while position < self.source.len {
+        let (next_offset, mapped_range) = loop {
             self.ensure_window(position)?;
             let map = self.map.as_ref().expect("window was installed");
             let local = (position - self.map_offset) as usize;
-            let available = &map[local..];
-            // Allow a final CRLF beyond the payload cap, but never scan an
-            // unbounded malformed record or reserve memory based on file size.
-            let remaining = max_bytes.saturating_add(2).saturating_sub(bytes.len());
-            if remaining == 0 {
-                bail!("Запись со смещения {offset} превышает лимит {max_bytes} байт");
+            let part = &map[local..];
+            let eof = position + part.len() as u64 == self.source.len;
+            if let Some(end) = scanner.advance(part, offset, &self.source.options, eof)? {
+                let next_offset = position + end.consumed as u64;
+                if self.split_record.is_empty() {
+                    break (next_offset, Some(local..local + end.payload_len));
+                }
+                // A CR at the end of the previous mapping can belong to CRLF.
+                let extra = end.payload_len.saturating_sub(self.split_record.len());
+                self.split_record.extend_from_slice(&part[..extra]);
+                self.split_record.truncate(end.payload_len);
+                break (next_offset, None);
             }
-            let chunk = &available[..available.len().min(remaining)];
-            let mut cursor = 0;
-            if position == 0
-                && self.source.options.encoding == Encoding::Utf8
-                && chunk.starts_with(b"\xef\xbb\xbf")
-            {
-                cursor = 3;
-            }
-            while cursor < chunk.len() {
-                if pending_cr_after_quote {
-                    if chunk[cursor] != b'\n' {
-                        bail!("После закрывающей кавычки ожидается разделитель или конец записи (смещение {})", position + cursor as u64);
-                    }
-                    return self.finish_record(offset, position, chunk, cursor, bytes);
-                }
-                let found = if state == FieldState::Quoted {
-                    memchr(b'"', &chunk[cursor..])
-                } else {
-                    memchr3(b'"', delimiter, b'\n', &chunk[cursor..])
-                };
-                let event = found.map_or(chunk.len(), |n| cursor + n);
-                if event > cursor {
-                    match state {
-                        FieldState::Closed => {
-                            if event - cursor == 1 && chunk[cursor] == b'\r' {
-                                pending_cr_after_quote = true;
-                            } else {
-                                bail!(
-                                    "Недопустимые символы после закрывающей кавычки (смещение {})",
-                                    position + cursor as u64
-                                );
-                            }
-                        }
-                        FieldState::Start => state = FieldState::Bare,
-                        _ => {}
-                    }
-                }
-                if event == chunk.len() {
-                    break;
-                }
-                let byte = chunk[event];
-                if pending_cr_after_quote {
-                    if byte == b'\n' {
-                        return self.finish_record(offset, position, chunk, event, bytes);
-                    }
-                    bail!(
-                        "После CR ожидается LF (смещение {})",
-                        position + event as u64
-                    );
-                }
-                match (state, byte) {
-                    (FieldState::Quoted, b'"') => state = FieldState::Closed,
-                    (FieldState::Closed, b'"') => state = FieldState::Quoted,
-                    (FieldState::Start, b'"') => state = FieldState::Quoted,
-                    (FieldState::Bare, b'"') => {
-                        bail!(
-                            "Кавычка внутри неэкранированного поля (смещение {})",
-                            position + event as u64
-                        )
-                    }
-                    (_, b'\n') => return self.finish_record(offset, position, chunk, event, bytes),
-                    (_, value) if value == delimiter => state = FieldState::Start,
-                    _ => unreachable!("SIMD scanner emitted an unexpected byte"),
-                }
-                cursor = event + 1;
-            }
-            bytes.extend_from_slice(chunk);
-            position += chunk.len() as u64;
-        }
-
-        if state == FieldState::Quoted {
-            bail!("Незакрытая кавычка в записи со смещения {offset}");
-        }
-        if pending_cr_after_quote {
-            bail!("Одиночный CR после закрывающей кавычки (смещение {offset})");
-        }
-        if bytes.len() > max_bytes {
-            bail!("Запись со смещения {offset} превышает лимит {max_bytes} байт");
-        }
+            self.split_record.extend_from_slice(part);
+            position += part.len() as u64;
+        };
+        let bytes = match mapped_range {
+            Some(range) => &self.map.as_ref().expect("window was installed")[range],
+            None => self.split_record.as_slice(),
+        };
         Ok(Some(Record {
             offset,
-            next_offset: position,
-            bytes,
-        }))
-    }
-
-    fn finish_record(
-        &self,
-        offset: u64,
-        position: u64,
-        chunk: &[u8],
-        newline: usize,
-        mut bytes: Vec<u8>,
-    ) -> Result<Option<Record>> {
-        bytes.extend_from_slice(&chunk[..newline]);
-        if bytes.last() == Some(&b'\r') {
-            bytes.pop();
-        }
-        if bytes.len() > self.source.options.max_record_bytes {
-            bail!(
-                "Запись со смещения {offset} превышает лимит {} байт",
-                self.source.options.max_record_bytes
-            );
-        }
-        Ok(Some(Record {
-            offset,
-            next_offset: position + newline as u64 + 1,
+            next_offset,
             bytes,
         }))
     }
