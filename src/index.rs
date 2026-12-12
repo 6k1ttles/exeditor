@@ -36,6 +36,7 @@ pub struct SparseIndex {
     scanned_bytes: u64,
     complete: bool,
     navigation: NavigationStatus,
+    ordinal: bool,
 }
 
 impl SparseIndex {
@@ -52,6 +53,20 @@ impl SparseIndex {
             scanned_bytes: 0,
             complete: false,
             navigation: NavigationStatus::MemoryOnly,
+            ordinal: false,
+        }
+    }
+
+    /// A table that resolves logical ordinals through its own physical index
+    /// already has random access. It needs no duplicate CSV offset array.
+    pub(crate) fn ordinals(rows: u64) -> Self {
+        Self {
+            stride: 1,
+            rows,
+            scanned_bytes: rows,
+            complete: true,
+            ordinal: true,
+            ..Self::new(2)
         }
     }
 
@@ -142,6 +157,10 @@ impl SparseIndex {
     /// Return the nearest known row at or before `row`. Callers must only seek
     /// within `rows()` unless they intentionally continue scanning forward.
     pub fn anchor(&self, row: u64) -> (u64, u64) {
+        if self.ordinal {
+            let at = row.min(self.rows);
+            return (at, at);
+        }
         let slot = (row / self.stride).min(self.anchors.len().saturating_sub(1) as u64);
         (
             slot * self.stride,

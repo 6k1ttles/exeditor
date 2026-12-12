@@ -86,6 +86,17 @@ impl DeltaBuffer {
         }
     }
 
+    /// Reassign the active table's share of a document-wide budget on switch.
+    /// Existing edits and both history stacks must fit before limits change.
+    pub fn set_limits(&mut self, max_bytes: usize, history_bytes: usize) -> Result<()> {
+        if self.used_bytes > max_bytes || self.used_history_bytes > history_bytes {
+            bail!("Недостаточно памяти для правок и истории таблицы");
+        }
+        self.max_bytes = max_bytes;
+        self.max_history_bytes = history_bytes;
+        Ok(())
+    }
+
     pub fn set(&mut self, row: u64, col: usize, original: &str, value: String) -> Result<()> {
         let cell = (row, col);
         let next = (value != original).then_some(value.as_str());

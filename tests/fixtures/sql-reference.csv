@@ -1,0 +1,674 @@
+table,id,value,note
+0,0,Ёж,"x, y();-- /* */"
+0,1,quote's,NULL
+0,2,"x, y();-- /* */",quote's
+0,3,"one
+two",
+0,4,,Ёж
+0,5,NULL,"one
+two"
+0,6,NULL,NULL
+0,7,Ёж,"x, y();-- /* */"
+0,8,quote's,NULL
+0,9,"x, y();-- /* */",quote's
+0,10,"one
+two",
+0,11,,Ёж
+0,12,NULL,"one
+two"
+0,13,NULL,NULL
+0,14,Ёж,"x, y();-- /* */"
+0,15,quote's,NULL
+0,16,"x, y();-- /* */",quote's
+0,17,"one
+two",
+0,18,,Ёж
+0,19,NULL,"one
+two"
+0,20,NULL,NULL
+0,21,Ёж,"x, y();-- /* */"
+0,22,quote's,NULL
+0,23,"x, y();-- /* */",quote's
+0,24,"one
+two",
+0,25,,Ёж
+0,26,NULL,"one
+two"
+0,27,NULL,NULL
+0,28,Ёж,"x, y();-- /* */"
+0,29,quote's,NULL
+0,30,"x, y();-- /* */",quote's
+0,31,"one
+two",
+0,32,,Ёж
+0,33,NULL,"one
+two"
+0,34,NULL,NULL
+0,35,Ёж,"x, y();-- /* */"
+0,36,quote's,NULL
+0,37,"x, y();-- /* */",quote's
+0,38,"one
+two",
+0,39,,Ёж
+0,40,NULL,"one
+two"
+0,41,NULL,NULL
+0,42,Ёж,"x, y();-- /* */"
+0,43,quote's,NULL
+0,44,"x, y();-- /* */",quote's
+0,45,"one
+two",
+0,46,,Ёж
+0,47,NULL,"one
+two"
+0,48,NULL,NULL
+0,49,Ёж,"x, y();-- /* */"
+0,50,quote's,NULL
+0,51,"x, y();-- /* */",quote's
+0,52,"one
+two",
+0,53,,Ёж
+0,54,NULL,"one
+two"
+0,55,NULL,NULL
+0,56,Ёж,"x, y();-- /* */"
+0,57,quote's,NULL
+0,58,"x, y();-- /* */",quote's
+0,59,"one
+two",
+0,60,,Ёж
+0,61,NULL,"one
+two"
+0,62,NULL,NULL
+0,63,Ёж,"x, y();-- /* */"
+0,64,quote's,NULL
+0,65,"x, y();-- /* */",quote's
+0,66,"one
+two",
+0,67,,Ёж
+0,68,NULL,"one
+two"
+0,69,NULL,NULL
+0,70,Ёж,"x, y();-- /* */"
+0,71,quote's,NULL
+0,72,"x, y();-- /* */",quote's
+0,73,"one
+two",
+0,74,,Ёж
+0,75,NULL,"one
+two"
+0,76,NULL,NULL
+0,77,Ёж,"x, y();-- /* */"
+0,78,quote's,NULL
+0,79,"x, y();-- /* */",quote's
+0,80,"one
+two",
+0,81,,Ёж
+0,82,NULL,"one
+two"
+0,83,NULL,NULL
+0,84,Ёж,"x, y();-- /* */"
+0,85,quote's,NULL
+0,86,"x, y();-- /* */",quote's
+0,87,"one
+two",
+0,88,,Ёж
+0,89,NULL,"one
+two"
+0,90,NULL,NULL
+0,91,Ёж,"x, y();-- /* */"
+0,92,quote's,NULL
+0,93,"x, y();-- /* */",quote's
+0,94,"one
+two",
+0,95,,Ёж
+0,96,NULL,"one
+two"
+0,97,NULL,NULL
+0,98,Ёж,"x, y();-- /* */"
+0,99,quote's,NULL
+0,100,"x, y();-- /* */",quote's
+0,101,"one
+two",
+0,102,,Ёж
+0,103,NULL,"one
+two"
+0,104,NULL,NULL
+0,105,Ёж,"x, y();-- /* */"
+0,106,quote's,NULL
+0,107,"x, y();-- /* */",quote's
+0,108,"one
+two",
+0,109,,Ёж
+0,110,NULL,"one
+two"
+0,111,NULL,NULL
+0,112,Ёж,"x, y();-- /* */"
+0,113,quote's,NULL
+0,114,"x, y();-- /* */",quote's
+0,115,"one
+two",
+0,116,,Ёж
+0,117,NULL,"one
+two"
+0,118,NULL,NULL
+0,119,Ёж,"x, y();-- /* */"
+0,120,quote's,NULL
+0,121,"x, y();-- /* */",quote's
+0,122,"one
+two",
+0,123,,Ёж
+0,124,NULL,"one
+two"
+0,125,NULL,NULL
+0,126,Ёж,"x, y();-- /* */"
+0,127,quote's,NULL
+0,128,"x, y();-- /* */",quote's
+0,129,"one
+two",
+0,130,,Ёж
+0,131,NULL,"one
+two"
+0,132,NULL,NULL
+0,133,Ёж,"x, y();-- /* */"
+0,134,quote's,NULL
+0,135,"x, y();-- /* */",quote's
+0,136,"one
+two",
+0,137,,Ёж
+0,138,NULL,"one
+two"
+0,139,NULL,NULL
+0,140,Ёж,"x, y();-- /* */"
+0,141,quote's,NULL
+0,142,"x, y();-- /* */",quote's
+0,143,"one
+two",
+0,144,,Ёж
+0,145,NULL,"one
+two"
+0,146,NULL,NULL
+0,147,Ёж,"x, y();-- /* */"
+0,148,quote's,NULL
+0,149,"x, y();-- /* */",quote's
+0,150,"one
+two",
+0,151,,Ёж
+0,152,NULL,"one
+two"
+0,153,NULL,NULL
+0,154,Ёж,"x, y();-- /* */"
+0,155,quote's,NULL
+0,156,"x, y();-- /* */",quote's
+0,157,"one
+two",
+0,158,,Ёж
+0,159,NULL,"one
+two"
+0,160,NULL,NULL
+0,161,Ёж,"x, y();-- /* */"
+0,162,quote's,NULL
+0,163,"x, y();-- /* */",quote's
+0,164,"one
+two",
+0,165,,Ёж
+0,166,NULL,"one
+two"
+0,167,NULL,NULL
+0,168,Ёж,"x, y();-- /* */"
+0,169,quote's,NULL
+0,170,"x, y();-- /* */",quote's
+0,171,"one
+two",
+0,172,,Ёж
+0,173,NULL,"one
+two"
+0,174,NULL,NULL
+0,175,Ёж,"x, y();-- /* */"
+0,176,quote's,NULL
+0,177,"x, y();-- /* */",quote's
+0,178,"one
+two",
+0,179,,Ёж
+0,180,NULL,"one
+two"
+0,181,NULL,NULL
+0,182,Ёж,"x, y();-- /* */"
+0,183,quote's,NULL
+0,184,"x, y();-- /* */",quote's
+0,185,"one
+two",
+0,186,,Ёж
+0,187,NULL,"one
+two"
+0,188,NULL,NULL
+0,189,Ёж,"x, y();-- /* */"
+0,190,quote's,NULL
+0,191,"x, y();-- /* */",quote's
+0,192,"one
+two",
+0,193,,Ёж
+0,194,NULL,"one
+two"
+0,195,NULL,NULL
+0,196,Ёж,"x, y();-- /* */"
+0,197,quote's,NULL
+0,198,"x, y();-- /* */",quote's
+0,199,"one
+two",
+0,200,,Ёж
+0,201,NULL,"one
+two"
+0,202,NULL,NULL
+0,203,Ёж,"x, y();-- /* */"
+0,204,quote's,NULL
+0,205,"x, y();-- /* */",quote's
+0,206,"one
+two",
+0,207,,Ёж
+0,208,NULL,"one
+two"
+0,209,NULL,NULL
+0,210,Ёж,"x, y();-- /* */"
+0,211,quote's,NULL
+0,212,"x, y();-- /* */",quote's
+0,213,"one
+two",
+0,214,,Ёж
+0,215,NULL,"one
+two"
+0,216,NULL,NULL
+0,217,Ёж,"x, y();-- /* */"
+0,218,quote's,NULL
+0,219,"x, y();-- /* */",quote's
+0,220,"one
+two",
+0,221,,Ёж
+0,222,NULL,"one
+two"
+0,223,NULL,NULL
+0,224,Ёж,"x, y();-- /* */"
+0,225,quote's,NULL
+0,226,"x, y();-- /* */",quote's
+0,227,"one
+two",
+0,228,,Ёж
+0,229,NULL,"one
+two"
+0,230,NULL,NULL
+0,231,Ёж,"x, y();-- /* */"
+0,232,quote's,NULL
+0,233,"x, y();-- /* */",quote's
+0,234,"one
+two",
+0,235,,Ёж
+0,236,NULL,"one
+two"
+0,237,NULL,NULL
+0,238,Ёж,"x, y();-- /* */"
+0,239,quote's,NULL
+0,240,"x, y();-- /* */",quote's
+0,241,"one
+two",
+0,242,,Ёж
+0,243,NULL,"one
+two"
+0,244,NULL,NULL
+0,245,Ёж,"x, y();-- /* */"
+0,246,quote's,NULL
+0,247,"x, y();-- /* */",quote's
+0,248,"one
+two",
+0,249,,Ёж
+0,250,NULL,"one
+two"
+0,251,NULL,NULL
+0,252,Ёж,"x, y();-- /* */"
+0,253,quote's,NULL
+0,254,"x, y();-- /* */",quote's
+0,255,"one
+two",
+0,256,,Ёж
+0,257,NULL,"one
+two"
+0,258,NULL,NULL
+0,259,Ёж,"x, y();-- /* */"
+0,260,quote's,NULL
+0,261,"x, y();-- /* */",quote's
+0,262,"one
+two",
+0,263,,Ёж
+0,264,NULL,"one
+two"
+0,265,NULL,NULL
+0,266,Ёж,"x, y();-- /* */"
+0,267,quote's,NULL
+0,268,"x, y();-- /* */",quote's
+0,269,"one
+two",
+0,270,,Ёж
+0,271,NULL,"one
+two"
+0,272,NULL,NULL
+0,273,Ёж,"x, y();-- /* */"
+0,274,quote's,NULL
+0,275,"x, y();-- /* */",quote's
+0,276,"one
+two",
+0,277,,Ёж
+0,278,NULL,"one
+two"
+0,279,NULL,NULL
+0,280,Ёж,"x, y();-- /* */"
+0,281,quote's,NULL
+0,282,"x, y();-- /* */",quote's
+0,283,"one
+two",
+0,284,,Ёж
+0,285,NULL,"one
+two"
+0,286,NULL,NULL
+0,287,Ёж,"x, y();-- /* */"
+0,288,quote's,NULL
+0,289,"x, y();-- /* */",quote's
+0,290,"one
+two",
+0,291,,Ёж
+0,292,NULL,"one
+two"
+0,293,NULL,NULL
+0,294,Ёж,"x, y();-- /* */"
+0,295,quote's,NULL
+0,296,"x, y();-- /* */",quote's
+0,297,"one
+two",
+0,298,,Ёж
+0,299,NULL,"one
+two"
+0,300,NULL,NULL
+0,301,Ёж,"x, y();-- /* */"
+0,302,quote's,NULL
+0,303,"x, y();-- /* */",quote's
+0,304,"one
+two",
+0,305,,Ёж
+0,306,NULL,"one
+two"
+0,307,NULL,NULL
+0,308,Ёж,"x, y();-- /* */"
+0,309,quote's,NULL
+0,310,"x, y();-- /* */",quote's
+0,311,"one
+two",
+0,312,,Ёж
+0,313,NULL,"one
+two"
+0,314,NULL,NULL
+0,315,Ёж,"x, y();-- /* */"
+0,316,quote's,NULL
+0,317,"x, y();-- /* */",quote's
+0,318,"one
+two",
+0,319,,Ёж
+0,320,NULL,"one
+two"
+0,321,NULL,NULL
+0,322,Ёж,"x, y();-- /* */"
+0,323,quote's,NULL
+0,324,"x, y();-- /* */",quote's
+0,325,"one
+two",
+0,326,,Ёж
+0,327,NULL,"one
+two"
+0,328,NULL,NULL
+0,329,Ёж,"x, y();-- /* */"
+0,330,quote's,NULL
+0,331,"x, y();-- /* */",quote's
+0,332,"one
+two",
+0,333,,Ёж
+0,334,NULL,"one
+two"
+0,335,NULL,NULL
+0,336,Ёж,"x, y();-- /* */"
+0,337,quote's,NULL
+0,338,"x, y();-- /* */",quote's
+0,339,"one
+two",
+0,340,,Ёж
+0,341,NULL,"one
+two"
+0,342,NULL,NULL
+0,343,Ёж,"x, y();-- /* */"
+0,344,quote's,NULL
+0,345,"x, y();-- /* */",quote's
+0,346,"one
+two",
+0,347,,Ёж
+0,348,NULL,"one
+two"
+0,349,NULL,NULL
+0,350,Ёж,"x, y();-- /* */"
+0,351,quote's,NULL
+0,352,"x, y();-- /* */",quote's
+0,353,"one
+two",
+0,354,,Ёж
+0,355,NULL,"one
+two"
+0,356,NULL,NULL
+0,357,Ёж,"x, y();-- /* */"
+0,358,quote's,NULL
+0,359,"x, y();-- /* */",quote's
+0,360,"one
+two",
+0,361,,Ёж
+0,362,NULL,"one
+two"
+0,363,NULL,NULL
+0,364,Ёж,"x, y();-- /* */"
+0,365,quote's,NULL
+0,366,"x, y();-- /* */",quote's
+0,367,"one
+two",
+0,368,,Ёж
+0,369,NULL,"one
+two"
+0,370,NULL,NULL
+0,371,Ёж,"x, y();-- /* */"
+0,372,quote's,NULL
+0,373,"x, y();-- /* */",quote's
+0,374,"one
+two",
+0,375,,Ёж
+0,376,NULL,"one
+two"
+0,377,NULL,NULL
+0,378,Ёж,"x, y();-- /* */"
+0,379,quote's,NULL
+0,380,"x, y();-- /* */",quote's
+0,381,"one
+two",
+0,382,,Ёж
+0,383,NULL,"one
+two"
+0,384,NULL,NULL
+0,385,Ёж,"x, y();-- /* */"
+0,386,quote's,NULL
+0,387,"x, y();-- /* */",quote's
+0,388,"one
+two",
+0,389,,Ёж
+0,390,NULL,"one
+two"
+0,391,NULL,NULL
+0,392,Ёж,"x, y();-- /* */"
+0,393,quote's,NULL
+0,394,"x, y();-- /* */",quote's
+0,395,"one
+two",
+0,396,,Ёж
+0,397,NULL,"one
+two"
+0,398,NULL,NULL
+0,399,Ёж,"x, y();-- /* */"
+0,400,quote's,NULL
+0,401,"x, y();-- /* */",quote's
+0,402,"one
+two",
+0,403,,Ёж
+0,404,NULL,"one
+two"
+0,405,NULL,NULL
+0,406,Ёж,"x, y();-- /* */"
+0,407,quote's,NULL
+0,408,"x, y();-- /* */",quote's
+0,409,"one
+two",
+0,410,,Ёж
+0,411,NULL,"one
+two"
+0,412,NULL,NULL
+0,413,Ёж,"x, y();-- /* */"
+0,414,quote's,NULL
+0,415,"x, y();-- /* */",quote's
+0,416,"one
+two",
+0,417,,Ёж
+0,418,NULL,"one
+two"
+0,419,NULL,NULL
+0,420,Ёж,"x, y();-- /* */"
+0,421,quote's,NULL
+0,422,"x, y();-- /* */",quote's
+0,423,"one
+two",
+0,424,,Ёж
+0,425,NULL,"one
+two"
+0,426,NULL,NULL
+0,427,Ёж,"x, y();-- /* */"
+0,428,quote's,NULL
+0,429,"x, y();-- /* */",quote's
+0,430,"one
+two",
+0,431,,Ёж
+0,432,NULL,"one
+two"
+0,433,NULL,NULL
+0,434,Ёж,"x, y();-- /* */"
+0,435,quote's,NULL
+0,436,"x, y();-- /* */",quote's
+0,437,"one
+two",
+0,438,,Ёж
+0,439,NULL,"one
+two"
+0,440,NULL,NULL
+0,441,Ёж,"x, y();-- /* */"
+0,442,quote's,NULL
+0,443,"x, y();-- /* */",quote's
+0,444,"one
+two",
+0,445,,Ёж
+0,446,NULL,"one
+two"
+0,447,NULL,NULL
+0,448,Ёж,"x, y();-- /* */"
+0,449,quote's,NULL
+0,450,"x, y();-- /* */",quote's
+0,451,"one
+two",
+0,452,,Ёж
+0,453,NULL,"one
+two"
+0,454,NULL,NULL
+0,455,Ёж,"x, y();-- /* */"
+0,456,quote's,NULL
+0,457,"x, y();-- /* */",quote's
+0,458,"one
+two",
+0,459,,Ёж
+0,460,NULL,"one
+two"
+0,461,NULL,NULL
+0,462,Ёж,"x, y();-- /* */"
+0,463,quote's,NULL
+0,464,"x, y();-- /* */",quote's
+0,465,"one
+two",
+0,466,,Ёж
+0,467,NULL,"one
+two"
+0,468,NULL,NULL
+0,469,Ёж,"x, y();-- /* */"
+0,470,quote's,NULL
+0,471,"x, y();-- /* */",quote's
+0,472,"one
+two",
+0,473,,Ёж
+0,474,NULL,"one
+two"
+0,475,NULL,NULL
+0,476,Ёж,"x, y();-- /* */"
+0,477,quote's,NULL
+0,478,"x, y();-- /* */",quote's
+0,479,"one
+two",
+0,480,,Ёж
+0,481,NULL,"one
+two"
+0,482,NULL,NULL
+0,483,Ёж,"x, y();-- /* */"
+0,484,quote's,NULL
+0,485,"x, y();-- /* */",quote's
+0,486,"one
+two",
+0,487,,Ёж
+0,488,NULL,"one
+two"
+0,489,NULL,NULL
+0,490,Ёж,"x, y();-- /* */"
+0,491,quote's,NULL
+0,492,"x, y();-- /* */",quote's
+0,493,"one
+two",
+0,494,,Ёж
+0,495,NULL,"one
+two"
+0,496,NULL,NULL
+0,497,Ёж,"x, y();-- /* */"
+0,498,quote's,NULL
+0,499,"x, y();-- /* */",quote's
+0,500,"one
+two",
+0,501,,Ёж
+0,502,NULL,"one
+two"
+0,503,NULL,NULL
+0,504,Ёж,"x, y();-- /* */"
+0,505,quote's,NULL
+0,506,"x, y();-- /* */",quote's
+0,507,"one
+two",
+0,508,,Ёж
+0,509,NULL,"one
+two"
+0,510,NULL,NULL
+0,511,Ёж,"x, y();-- /* */"
+0,512,quote's,NULL
+0,513,"x, y();-- /* */",quote's
+0,514,"one
+two",
+0,515,,Ёж
+0,516,NULL,"one
+two"
+0,517,NULL,NULL
+0,518,Ёж,"x, y();-- /* */"
+0,519,quote's,NULL
+0,520,after,NULL
+0,521,end,NULL
+1,10,NULL,in east; -- /* and */
+1,20,NULL,NULL
+1,30,другая таблица,

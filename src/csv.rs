@@ -47,7 +47,7 @@ fn validate_options(options: &CsvOptions) -> Result<()> {
     Ok(())
 }
 
-fn decode_bytes(bytes: &[u8], encoding: Encoding) -> Result<String> {
+pub(crate) fn decode_bytes(bytes: &[u8], encoding: Encoding) -> Result<String> {
     match encoding {
         Encoding::Utf8 => Ok(std::str::from_utf8(bytes)
             .context("Invalid UTF-8; select the correct source encoding")?

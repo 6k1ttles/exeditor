@@ -1,3 +1,6 @@
+mod table;
+
+use self::table::{OpenProgress, SqlSession, Table};
 use std::{
     path::PathBuf,
     sync::{
@@ -48,6 +51,7 @@ struct Page {
 }
 
 struct Opened {
+    sql: Option<Box<SqlSession>>,
     header: bool,
     source: Arc<Source>,
     index: SharedIndex,
@@ -84,6 +88,7 @@ enum ForegroundResult {
 }
 
 struct Foreground {
+    opening: Option<Arc<OpenProgress>>,
     receiver: mpsc::Receiver<Result<ForegroundResult>>,
     cancel: Arc<AtomicBool>,
 }
@@ -94,14 +99,14 @@ enum JobTask {
         index: SharedIndex,
     },
     Search {
-        source: Arc<Source>,
+        source: Arc<Table>,
         index: SharedIndex,
         delta: DeltaSnapshot,
         query: SearchQuery,
         state: Arc<Mutex<SearchState>>,
     },
     Export {
-        source: Arc<Source>,
+        source: Arc<Table>,
         delta: DeltaSnapshot,
         query: Option<SearchQuery>,
         header: bool,
@@ -143,11 +148,12 @@ enum DiscardAction {
 
 pub struct ExeditorApp {
     source: Option<Arc<Source>>,
+    sql: Option<Box<SqlSession>>,
     index: SharedIndex,
     headings: Vec<String>,
     delta: DeltaBuffer,
     foreground: Option<Foreground>,
-    pending_page: Option<PageRequest>,
+    pending_page: Option<PageRequest<Table>>,
     background: Option<Background>,
     pending_job: Option<JobTask>,
     page: Option<Page>,
@@ -363,6 +369,7 @@ fn open_source(
         cancelled,
     )?;
     Ok(ForegroundResult::Opened(Opened {
+        sql: None,
         header,
         source,
         index,
@@ -407,6 +414,7 @@ impl ExeditorApp {
         cc.egui_ctx.set_style(style);
         Self {
             source: None,
+            sql: None,
             index: Arc::new(RwLock::new(SparseIndex::new(65_536))),
             headings: Vec::new(),
             delta: DeltaBuffer::new(DELTA_BYTES, HISTORY_BYTES),
@@ -462,7 +470,11 @@ impl ExeditorApp {
             let _ = sender.send(result);
             context.request_repaint();
         });
-        self.foreground = Some(Foreground { receiver, cancel });
+        self.foreground = Some(Foreground {
+            receiver,
+            cancel,
+            opening: None,
+        });
     }
 
     fn options(&self) -> CsvOptions {
@@ -473,6 +485,56 @@ impl ExeditorApp {
         }
     }
 
+    fn active_table(&self) -> Option<Arc<Table>> {
+        Some(Arc::new(match &self.sql {
+            Some(session) => Table::Sql(session.table().clone()),
+            None => Table::Csv(self.source.clone()?),
+        }))
+    }
+
+    fn total_changes(&self) -> usize {
+        self.delta.len() + self.sql.as_ref().map_or(0, |sql| sql.parked_changes)
+    }
+
+    /// Discard table-local work before changing row identity. In-flight search
+    /// results are isolated in their old state until the worker exits.
+    fn reset_view(&mut self) {
+        if let Some(job) = &self.background {
+            job.control.cancel();
+        }
+        self.pending_job = None;
+        self.pending_page = None;
+        self.editor = None;
+        self.filter = false;
+        self.applied_query = None;
+        self.search_state = None;
+        self.search_column.clear();
+        self.page_start = 0;
+        self.column_start = 0;
+        self.jump = "1".into();
+        self.page = None;
+        self.error = None;
+    }
+
+    fn switch_table(&mut self, id: usize, ctx: &egui::Context) {
+        let Some(sql) = self.sql.as_mut() else {
+            return;
+        };
+        if id == sql.active || self.foreground.is_some() || self.editor.is_some() {
+            return;
+        }
+        if let Err(error) = sql.switch(id, &mut self.delta) {
+            self.error = Some(error.to_string());
+            return;
+        }
+        let table = sql.table().clone();
+        self.reset_view();
+        self.index = Arc::new(RwLock::new(table.navigation()));
+        self.headings = table::headings(&table);
+        self.notice = format!("{} · {} строк", table.name(), number(table.row_count()));
+        self.request_page(ctx);
+    }
+
     fn request_open(&mut self, path: Option<PathBuf>, ctx: &egui::Context) {
         if self.foreground.is_some()
             || self.editor.is_some()
@@ -481,7 +543,7 @@ impl ExeditorApp {
         {
             return;
         }
-        if !self.delta.is_empty() {
+        if self.total_changes() > 0 {
             self.discard = Some(path.map(DiscardAction::Path).unwrap_or(DiscardAction::Open));
             return;
         }
@@ -492,22 +554,35 @@ impl ExeditorApp {
         let options = self.options();
         let header = self.header;
         self.notice = "Открытие файла…".into();
+        let progress = Arc::new(OpenProgress::default());
+        let worker_progress = progress.clone();
         self.spawn_foreground(ctx, move |cancel| {
             let path = path.or_else(|| {
                 rfd::FileDialog::new()
-                    .add_filter("Табличные данные", &["csv", "tsv", "txt"])
+                    .add_filter("Табличные данные", &["csv", "tsv", "txt", "sql"])
+                    .add_filter("SQL-дамп", &["sql"])
                     .add_filter("Все файлы", &["*"])
                     .pick_file()
             });
             match path {
+                Some(path)
+                    if path
+                        .extension()
+                        .is_some_and(|ext| ext.eq_ignore_ascii_case("sql")) =>
+                {
+                    table::open_sql(path, options.encoding, &cancel, &worker_progress)
+                }
                 Some(path) => open_source(path, options, header, &cancel),
                 None => Ok(ForegroundResult::Noop),
             }
         });
+        if let Some(foreground) = &mut self.foreground {
+            foreground.opening = Some(progress);
+        }
     }
 
-    fn page_request(&self) -> Option<PageRequest> {
-        let source = self.source.clone()?;
+    fn page_request(&self) -> Option<PageRequest<Table>> {
+        let source = self.active_table()?;
         let hits = if self.filter {
             let state = self
                 .search_state
@@ -588,30 +663,50 @@ impl ExeditorApp {
                     delta,
                     query,
                     state,
-                } => jobs::run_search(
-                    source,
-                    index,
-                    delta,
-                    query,
-                    MAX_HITS,
-                    worker_control.clone(),
-                    state,
-                ),
+                } => match source.as_ref() {
+                    Table::Csv(file) => jobs::run_search(
+                        file.clone(),
+                        index,
+                        delta,
+                        query,
+                        MAX_HITS,
+                        worker_control.clone(),
+                        state,
+                    ),
+                    Table::Sql(table) => jobs::run_table_search(
+                        table.clone(),
+                        delta,
+                        query,
+                        MAX_HITS,
+                        worker_control.clone(),
+                        state,
+                    ),
+                },
                 JobTask::Export {
                     source,
                     delta,
                     query,
                     header,
                     destination,
-                } => jobs::run_export(
-                    source,
-                    delta,
-                    query,
-                    header,
-                    destination,
-                    worker_control.clone(),
-                    worker_progress.clone(),
-                ),
+                } => match source.as_ref() {
+                    Table::Csv(file) => jobs::run_export(
+                        file.clone(),
+                        delta,
+                        query,
+                        header,
+                        destination,
+                        worker_control.clone(),
+                        worker_progress.clone(),
+                    ),
+                    Table::Sql(table) => jobs::run_sql_export(
+                        table.clone(),
+                        delta,
+                        query,
+                        destination,
+                        worker_control.clone(),
+                        worker_progress.clone(),
+                    ),
+                },
             };
             let error = result.err().map(|e| {
                 if worker_control.is_cancelled() {
@@ -654,36 +749,35 @@ impl ExeditorApp {
                 Err(mpsc::TryRecvError::Empty) => None,
             });
         if let Some(result) = result {
-            self.foreground = None;
+            let cancelled = self
+                .foreground
+                .take()
+                .is_some_and(|task| task.cancel.load(Ordering::Relaxed));
             if let Some(job) = &self.background {
                 job.control.set_paused(job.user_paused);
             }
             match result {
+                _ if cancelled => self.notice = "Операция отменена".into(),
                 Ok(ForegroundResult::Opened(opened)) => {
-                    if let Some(job) = &self.background {
-                        job.control.cancel();
-                    }
+                    self.reset_view();
                     self.document_header = opened.header;
                     self.source = Some(opened.source.clone());
+                    self.sql = opened.sql;
                     self.index = opened.index.clone();
                     self.headings = opened.headings;
                     self.page = Some(opened.page);
                     self.delta = DeltaBuffer::new(DELTA_BYTES, HISTORY_BYTES);
-                    self.page_start = 0;
-                    self.column_start = 0;
-                    self.filter = false;
-                    self.search_state = None;
-                    self.applied_query = None;
-                    self.editor = None;
-                    self.pending_page = None;
-                    self.pending_job = None;
-                    self.error = None;
                     let needs_index = opened
                         .index
                         .read()
                         .unwrap_or_else(|p| p.into_inner())
                         .needs_index_job();
-                    if needs_index {
+                    if let Some(sql) = &self.sql {
+                        self.notice = format!(
+                            "Открыто таблиц SQL — {}. Правки сохраняются при переключении.",
+                            sql.dump.tables().len()
+                        );
+                    } else if needs_index {
                         self.notice =
                             "Файл открыт. Изменения хранятся в памяти до экспорта.".into();
                         self.queue_job(JobTask::Index {
@@ -721,14 +815,14 @@ impl ExeditorApp {
                     }
                 }
                 Ok(ForegroundResult::Destination(Some(destination), filtered)) => {
-                    if let Some(source) = &self.source {
+                    if let Some(source) = self.active_table() {
                         let query = if filtered {
                             self.applied_query.clone()
                         } else {
                             None
                         };
                         self.queue_job(JobTask::Export {
-                            source: source.clone(),
+                            source,
                             delta: self.delta.snapshot(),
                             query,
                             header: self.document_header,
@@ -839,7 +933,7 @@ impl ExeditorApp {
         {
             return;
         }
-        let Some(source) = self.source.clone() else {
+        let Some(source) = self.active_table() else {
             return;
         };
         let column = if self.search_column.trim().is_empty() {
@@ -885,7 +979,7 @@ impl ExeditorApp {
         {
             return;
         }
-        let Some(source) = self.source.clone() else {
+        let Some(source) = self.active_table() else {
             return;
         };
         self.spawn_foreground(ctx, move |_| {
@@ -951,6 +1045,83 @@ impl ExeditorApp {
         }
     }
 
+    fn table_picker(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        let Some(sql) = self.sql.as_mut() else {
+            return;
+        };
+        let enabled = self.foreground.is_none()
+            && self.editor.is_none()
+            && self.discard.is_none()
+            && !self.closing
+            && self
+                .background
+                .as_ref()
+                .is_none_or(|job| job.label != "Экспорт")
+            && !matches!(self.pending_job, Some(JobTask::Export { .. }));
+        let active = sql.active;
+        let mut selected = active;
+        let count = sql.dump.tables().len();
+        let modified = !self.delta.is_empty();
+        ui.add_space(8.0);
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("SQL").strong().color(ACCENT));
+            ui.label(format!("Таблица {} из {count}", active + 1));
+            ui.add_enabled_ui(enabled, |ui| {
+                ui.horizontal(|ui| {
+                    let title = sql.table().name();
+                    let short = if title.chars().count() > 40 {
+                        format!("{}…", title.chars().take(39).collect::<String>())
+                    } else {
+                        title.to_owned()
+                    };
+                    egui::ComboBox::from_id_salt("sql_table")
+                        .width(310.0)
+                        .selected_text(if modified {
+                            format!("● {short}")
+                        } else {
+                            short
+                        })
+                        .show_ui(ui, |ui| {
+                            let filter = sql.find_table.trim().to_lowercase();
+                            let mut any = false;
+                            for (i, table) in sql.dump.tables().iter().enumerate() {
+                                if !filter.is_empty()
+                                    && !table.name().to_lowercase().contains(&filter)
+                                {
+                                    continue;
+                                }
+                                any = true;
+                                let dirty = if i == active { modified } else { sql.dirty(i) };
+                                let marker = if dirty { "● " } else { "" };
+                                let label = format!(
+                                    "{marker}{}  ·  {} строк",
+                                    table.name(),
+                                    number(table.row_count())
+                                );
+                                ui.selectable_value(&mut selected, i, label);
+                            }
+                            if !any {
+                                ui.weak("Нет подходящих таблиц");
+                            }
+                        })
+                        .response
+                        .on_hover_text(title);
+                    if count > 6 {
+                        ui.add(
+                            egui::TextEdit::singleline(&mut sql.find_table)
+                                .hint_text("Фильтр имён таблиц")
+                                .desired_width(165.0),
+                        );
+                    }
+                });
+            });
+            ui.weak(format!("{} столбцов", sql.table().columns().len()));
+        });
+        if selected != active {
+            self.switch_table(selected, ctx);
+        }
+    }
+
     fn top_bar(&mut self, ctx: &egui::Context) {
         egui::TopBottomPanel::top("top")
             .frame(
@@ -973,7 +1144,7 @@ impl ExeditorApp {
                         if ui
                             .add_enabled(
                                 self.foreground.is_none(),
-                                egui::Button::new("Открыть CSV"),
+                                egui::Button::new("Открыть CSV / SQL"),
                             )
                             .clicked()
                         {
@@ -997,7 +1168,7 @@ impl ExeditorApp {
                         )
                         .on_hover_text(source.path.display().to_string());
                         ui.label(RichText::new(bytes(source.len)).color(MUTED));
-                        let changes = self.delta.len();
+                        let changes = self.total_changes();
                         if changes > 0 {
                             ui.label(
                                 RichText::new(format!(
@@ -1012,7 +1183,11 @@ impl ExeditorApp {
                                 if ui
                                     .add_enabled(
                                         self.foreground.is_none(),
-                                        egui::Button::new("Весь файл с правками…"),
+                                        egui::Button::new(if self.sql.is_some() {
+                                            "Активная таблица в CSV…"
+                                        } else {
+                                            "Весь файл с правками…"
+                                        }),
                                     )
                                     .clicked()
                                 {
@@ -1069,6 +1244,7 @@ impl ExeditorApp {
                             }
                         });
                     });
+                    self.table_picker(ui, ctx);
                 }
             });
     }
@@ -1086,7 +1262,12 @@ impl ExeditorApp {
             });
             ui.checkbox(&mut self.case_sensitive, "Учитывать регистр");
             if ui.add_sized([ui.available_width(), 34.0], egui::Button::new(RichText::new("Найти строки").color(ACCENT))).clicked() || enter { self.begin_search(ctx); }
-            ui.label(RichText::new("Точный фрагмент текста. Пустой запрос — все строки. Поиск включает заголовок.").small().color(MUTED));
+            let hint = if self.sql.is_some() {
+                "Поиск по активной таблице. Пустой запрос выбирает все строки данных."
+            } else {
+                "Точный фрагмент текста. Пустой запрос — все строки. Поиск включает заголовок."
+            };
+            ui.label(RichText::new(hint).small().color(MUTED));
             if self.search_state.is_some() {
                 ui.add_space(7.0);
                 if ui.checkbox(&mut self.filter, "Показать только совпадения").changed() { self.page_start = 0; self.request_page(ctx); }
@@ -1119,15 +1300,34 @@ impl ExeditorApp {
                 let index = self.index.read().unwrap_or_else(|p| p.into_inner());
                 (index.rows(), index.memory_bytes(), index.complete(), index.needs_index_job())
             };
+            let (index_bytes, edits, history) = self.sql.as_ref().map_or(
+                (index_bytes, self.delta.memory_bytes(), self.delta.history_bytes()),
+                |sql| (
+                    sql.index_bytes,
+                    self.delta.memory_bytes() + sql.parked_bytes,
+                    self.delta.history_bytes() + sql.parked_history,
+                ),
+            );
             egui::Grid::new("memory").num_columns(2).spacing([12.0, 7.0]).show(ui, |ui| {
                 ui.label("Индекс"); ui.label(bytes(index_bytes as u64)); ui.end_row();
-                ui.label("Правки"); ui.label(format!("{} / 32 МиБ", bytes(self.delta.memory_bytes() as u64))); ui.end_row();
-                ui.label("История"); ui.label(format!("{} / 16 МиБ", bytes(self.delta.history_bytes() as u64))); ui.end_row();
+                ui.label("Правки");
+                ui.label(format!("{} / 32 МиБ", bytes(edits as u64)));
+                ui.end_row();
+                ui.label("История");
+                ui.label(format!("{} / 16 МиБ", bytes(history as u64)));
+                ui.end_row();
             });
             ui.add_space(6.0);
             ui.label(RichText::new("Это бюджеты структур, не общий RSS. Файловым кешем управляет ОС.").small().color(MUTED));
             ui.add_space(10.0);
-            ui.label(format!("{} строк {}", number(indexed), if complete { "в файле" } else { "проиндексировано" }));
+            let scope = if self.sql.is_some() {
+                "в таблице"
+            } else if complete {
+                "в файле"
+            } else {
+                "проиндексировано"
+            };
+            ui.label(format!("{} строк {scope}", number(indexed)));
             if self.background.is_none() && needs_job && ui.button("Продолжить индексирование").clicked() {
                 if let Some(source) = &self.source { self.queue_job(JobTask::Index { source: source.clone(), index: self.index.clone() }); }
             }
@@ -1144,9 +1344,35 @@ impl ExeditorApp {
                     .inner_margin(12.0),
             )
             .show(ctx, |ui| {
+                if let Some(task) = &self.foreground {
+                    if let Some(opening) = &task.opening {
+                        let total = opening.length.load(Ordering::Relaxed);
+                        if total > 0 {
+                            let scanned = opening.scanned.load(Ordering::Relaxed);
+                            ui.horizontal(|ui| {
+                                ui.spinner();
+                                ui.label(RichText::new("Чтение SQL-дампа").strong().color(ACCENT));
+                                ui.add(
+                                    egui::ProgressBar::new(scanned as f32 / total as f32)
+                                        .desired_width(220.0)
+                                        .show_percentage(),
+                                );
+                                ui.label(format!("{} из {}", bytes(scanned), bytes(total)));
+                                if ui.button("Отменить").clicked() {
+                                    task.cancel.store(true, Ordering::Relaxed);
+                                }
+                            });
+                            return;
+                        }
+                    }
+                }
                 if let Some(job) = &mut self.background {
                     let progress = job.progress();
                     let fraction = self.source.as_ref().map_or(0.0, |source| {
+                        if let Some(sql) = &self.sql {
+                            let rows = sql.table().row_count().max(1);
+                            return (progress.rows as f64 / rows as f64).min(1.0) as f32;
+                        }
                         if source.len == 0 {
                             1.0
                         } else {
@@ -1301,7 +1527,7 @@ impl ExeditorApp {
             });
             return;
         }
-        if page.rows.is_empty() {
+        if page.rows.is_empty() && (self.sql.is_none() || self.filter) {
             ui.centered_and_justified(|ui| {
                 ui.label(
                     RichText::new(if self.filter {
@@ -1330,7 +1556,8 @@ impl ExeditorApp {
             .max(self.headings.len())
             .saturating_sub(colstart)
             .min(COLUMNS);
-        egui::ScrollArea::horizontal().id_salt("table_horizontal").auto_shrink([false, false]).show(ui, |ui| {
+        let view_id = self.sql.as_ref().map(|session| session.active);
+        egui::ScrollArea::horizontal().id_salt(("table_horizontal", view_id)).auto_shrink([false, false]).show(ui, |ui| {
             ui.set_min_width(78.0 + visible_columns as f32 * (column_width + 3.0));
             ui.horizontal(|ui| {
                 ui.add_sized([72.0, 29.0], egui::Label::new(RichText::new("СТРОКА").small().color(MUTED)));
@@ -1343,7 +1570,10 @@ impl ExeditorApp {
                 }
             });
             ui.separator();
-            egui::ScrollArea::vertical().id_salt(("table_vertical", start, self.filter)).auto_shrink([false, false]).show_rows(ui, row_height, count, |ui, visible| {
+            if count == 0 {
+                ui.weak("В таблице нет строк данных");
+            }
+            egui::ScrollArea::vertical().id_salt(("table_vertical", view_id, start, self.filter)).auto_shrink([false, false]).show_rows(ui, row_height, count, |ui, visible| {
                 for position in visible {
                     let row = &page.rows[position];
                     let fill = if position % 2 == 0 { Color32::from_rgb(23, 31, 41) } else { Color32::from_rgb(19, 25, 34) };
@@ -1377,7 +1607,7 @@ impl ExeditorApp {
     fn welcome(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
         ui.add_space((ui.available_height() * 0.16).max(20.0));
         ui.vertical_centered(|ui| {
-            ui.label(RichText::new("CSV без тяжести").size(40.0).strong());
+            ui.label(RichText::new("Большие CSV и SQL-дампы").size(40.0).strong());
             ui.add_space(12.0);
             ui.label(
                 RichText::new("Миллионы строк. Только нужные данные в памяти.")
@@ -1388,11 +1618,7 @@ impl ExeditorApp {
             if ui
                 .add_sized(
                     [240.0, 48.0],
-                    egui::Button::new(
-                        RichText::new("Открыть большой CSV")
-                            .size(18.0)
-                            .color(ACCENT),
-                    ),
+                    egui::Button::new(RichText::new("Открыть CSV / SQL").size(18.0).color(ACCENT)),
                 )
                 .clicked()
             {
@@ -1435,11 +1661,11 @@ impl ExeditorApp {
             });
             ui.add_space(28.0);
             ui.label(
-                RichText::new("Перед открытием выберите разделитель и кодировку в настройках.")
+                RichText::new("Выберите кодировку файла. Разделитель и заголовок относятся к CSV.")
                     .small()
                     .color(MUTED),
             );
-            if ui.button("Параметры CSV").clicked() {
+            if ui.button("Параметры открытия").clicked() {
                 self.settings = true;
             }
         });
@@ -1448,11 +1674,11 @@ impl ExeditorApp {
     fn dialogs(&mut self, ctx: &egui::Context) {
         if self.settings {
             let mut open = true;
-            egui::Window::new("Параметры открытия CSV").open(&mut open).resizable(false).collapsible(false).default_width(450.0).show(ctx, |ui| {
-                ui.label("Эти параметры применяются при следующем открытии файла.");
+            egui::Window::new("Открытие CSV и SQL").open(&mut open).resizable(false).collapsible(false).default_width(450.0).show(ctx, |ui| {
+                ui.label("Для SQL выберите кодировку. Имена столбцов читаются из дампа.");
                 ui.add_space(10.0);
                 egui::Grid::new("csv_settings").num_columns(2).spacing([24.0, 12.0]).show(ui, |ui| {
-                    ui.label("Разделитель");
+                    ui.label("Разделитель CSV");
                     egui::ComboBox::from_id_salt("delimiter").selected_text(match self.delimiter { b';' => "Точка с запятой ;", b'\t' => "Табуляция", b'|' => "Вертикальная черта |", _ => "Запятая ," }).show_ui(ui, |ui| {
                         ui.selectable_value(&mut self.delimiter, b',', "Запятая ,");
                         ui.selectable_value(&mut self.delimiter, b';', "Точка с запятой ;");
@@ -1464,7 +1690,7 @@ impl ExeditorApp {
                         if ui.selectable_label(matches!(self.encoding, Encoding::Utf8), "UTF-8").clicked() { self.encoding = Encoding::Utf8; }
                         if ui.selectable_label(matches!(self.encoding, Encoding::Windows1251), "Windows-1251").clicked() { self.encoding = Encoding::Windows1251; }
                     }); ui.end_row();
-                    ui.label("Заголовок"); ui.checkbox(&mut self.header, "Первая строка — названия столбцов"); ui.end_row();
+                    ui.label("Заголовок CSV"); ui.checkbox(&mut self.header, "Первая строка — названия столбцов"); ui.end_row();
                 });
                 ui.add_space(12.0);
                 ui.label(RichText::new("Кавычки, экранированные кавычки и переносы строк внутри ячеек поддерживаются. Лимит записи: 8 МиБ; столбцов: 4096.").color(MUTED));
@@ -1552,7 +1778,9 @@ impl ExeditorApp {
                 self.editor = None;
             }
         }
-        if let (Some(edit), Some(source)) = (validate, self.source.clone()) {
+        if let Some((edit, source)) =
+            validate.and_then(|edit| self.active_table().map(|source| (edit, source)))
+        {
             let delta = self.delta.snapshot_row(edit.row);
             self.spawn_foreground(ctx, move |_| validate_edit(source, delta, edit));
         }
@@ -1566,9 +1794,13 @@ impl ExeditorApp {
                 .show(ctx, |ui| {
                     ui.label(format!(
                         "{} изменённых ячеек. Оригинальный файл не изменён.",
-                        self.delta.len()
+                        self.total_changes()
                     ));
-                    ui.label("Экспортируйте файл, если хотите сохранить эти правки.");
+                    ui.label(if self.sql.is_some() {
+                        "Экспортируйте каждую изменённую таблицу в отдельный CSV."
+                    } else {
+                        "Экспортируйте файл, если хотите сохранить эти правки."
+                    });
                     if self.editor.is_some() {
                         ui.label("Есть открытый редактор ячейки. Его текст ещё не применён.");
                     }
@@ -1677,7 +1909,7 @@ impl eframe::App for ExeditorApp {
         }
         if ctx.input(|i| i.viewport().close_requested()) {
             if !self.allow_close
-                && (!self.delta.is_empty()
+                && (self.total_changes() > 0
                     || self
                         .editor
                         .as_ref()
@@ -1953,5 +2185,124 @@ mod tests {
         assert_eq!(shown.chars().count(), PREVIEW_CHARS);
         assert!(truncated);
         assert_eq!(preview("a\nb").0, "a ↵ b");
+    }
+
+    fn poll_until_idle(app: &mut ExeditorApp, ctx: &egui::Context) {
+        let limit = Instant::now() + Duration::from_secs(5);
+        loop {
+            app.poll(ctx);
+            if app.foreground.is_none() && app.background.is_none() && app.pending_job.is_none() {
+                return;
+            }
+            assert!(Instant::now() < limit, "SQL document worker did not finish");
+            thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    #[test]
+    fn switching_sql_table_cancels_search_and_preserves_local_history_and_close_prompt() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("document.SQL");
+        std::fs::write(&path, b"CREATE TABLE a (key INT, av TEXT); CREATE TABLE b (key INT, bv TEXT); INSERT INTO a VALUES (0,'old-a'); INSERT INTO b VALUES (0,'old-b');").unwrap();
+        let ctx = egui::Context::default();
+        let cc = eframe::CreationContext::_new_kittest(ctx.clone());
+        let mut app = ExeditorApp::new(&cc, None);
+        app.request_open(Some(path.clone()), &ctx);
+        poll_until_idle(&mut app, &ctx);
+        assert!(app.error.is_none(), "{:?}", app.error);
+        assert_eq!(app.headings, ["key", "av"]);
+        let row = &app.page.as_ref().unwrap().rows[0];
+        assert_eq!(
+            (row.number, row.offset, row.cells[1].as_str()),
+            (0, 0, "old-a")
+        );
+        app.delta.set(0, 1, "old-a", "edit-a".into()).unwrap();
+        assert!(app.delta.undo());
+
+        let cancelled = Arc::new(JobControl::new(IoMode::Fast));
+        cancelled.set_paused(true);
+        let stale_state = Arc::<Mutex<SearchState>>::default();
+        let query = SearchQuery {
+            text: "old-a".into(),
+            column: Some(1),
+            case_sensitive: true,
+        };
+        let handle = thread::spawn({
+            let source = app.active_table().unwrap();
+            let control = cancelled.clone();
+            let state = stale_state.clone();
+            let query = query.clone();
+            move || {
+                let error =
+                    jobs::run_table_search(source, Default::default(), query, 10, control, state)
+                        .unwrap_err();
+                assert!(error.to_string().contains("отменена"));
+            }
+        });
+        app.filter = true;
+        app.applied_query = Some(query);
+        app.search_state = Some(stale_state.clone());
+        app.background = Some(Background {
+            handle,
+            control: cancelled.clone(),
+            progress: Arc::default(),
+            search: Some(stale_state.clone()),
+            label: "Поиск",
+            user_paused: true,
+        });
+        app.switch_table(1, &ctx);
+        assert!(cancelled.is_cancelled());
+        assert!(!app.filter);
+        assert!(app.search_state.is_none());
+        assert!(app.applied_query.is_none());
+        poll_until_idle(&mut app, &ctx);
+        assert!(stale_state.lock().unwrap().progress.error.is_some());
+        assert!(app.error.is_none(), "{:?}", app.error);
+        assert_eq!(app.headings, ["key", "bv"]);
+        assert_eq!(app.page.as_ref().unwrap().rows[0].cells, ["0", "old-b"]);
+        assert!(app.delta.is_empty());
+        assert!(!app.delta.can_redo());
+
+        app.delta.set(0, 1, "old-b", "edit-b".into()).unwrap();
+        app.switch_table(0, &ctx);
+        poll_until_idle(&mut app, &ctx);
+        assert!(app.delta.is_empty());
+        assert!(app.delta.redo());
+        assert_eq!(app.delta.get(0, 1), Some("edit-a"));
+        assert_eq!(app.total_changes(), 2);
+        app.switch_table(1, &ctx);
+        poll_until_idle(&mut app, &ctx);
+        assert_eq!(app.delta.get(0, 1), Some("edit-b"));
+        assert!(app.delta.undo());
+        assert!(app.delta.is_empty());
+        assert!(app.delta.redo());
+        assert_eq!(app.delta.get(0, 1), Some("edit-b"));
+        assert!(app.delta.undo());
+        assert_eq!(app.total_changes(), 1);
+
+        let mut raw = egui::RawInput::default();
+        raw.viewports
+            .get_mut(&egui::ViewportId::ROOT)
+            .unwrap()
+            .events
+            .push(egui::ViewportEvent::Close);
+        let mut frame = eframe::Frame::_new_kittest();
+        let _ = ctx.run(raw, |ctx| eframe::App::update(&mut app, ctx, &mut frame));
+        assert!(matches!(app.discard, Some(DiscardAction::Exit)));
+        assert!(!app.closing);
+        assert!(app.delta.is_empty());
+    }
+
+    #[test]
+    fn cancelled_sql_open_never_publishes_a_catalog_to_the_grid() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("cancel.sql");
+        std::fs::write(&path, b"INSERT INTO a VALUES ('test');").unwrap();
+        let progress = OpenProgress::default();
+        let result = table::open_sql(path, Encoding::Utf8, &AtomicBool::new(true), &progress);
+        let error = result.err().expect("cancelled SQL open returned a result");
+        assert!(format!("{error:#}").contains("Загрузка отменена"));
+        assert!(progress.length.load(Ordering::Relaxed) > 0);
+        assert_eq!(progress.scanned.load(Ordering::Relaxed), 0);
     }
 }

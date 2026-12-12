@@ -2,6 +2,9 @@
 //! CSV blocks are decoded in parallel. Export keeps a sequential writer.
 
 mod scan;
+mod table;
+
+pub use table::{run_sql_export, run_table_search};
 
 use crate::csv::{encode_record, UTF8_BOM};
 use crate::delta::DeltaSnapshot;
@@ -468,6 +471,37 @@ fn check_destination(destination: &Path) -> Result<()> {
     }
 }
 
+fn export_file(destination: &Path) -> Result<tempfile::NamedTempFile> {
+    check_destination(destination)?;
+    let parent = destination
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    tempfile::Builder::new()
+        .prefix(".exeditor-")
+        .suffix(".partial")
+        .tempfile_in(parent)
+        .context("Не удалось создать временный файл экспорта")
+}
+
+fn commit_export(
+    temporary: tempfile::NamedTempFile,
+    destination: &Path,
+    control: &JobControl,
+) -> Result<()> {
+    check_control(control)?;
+    temporary
+        .as_file()
+        .sync_all()
+        .context("Не удалось завершить запись экспорта")?;
+    check_control(control)?;
+    temporary
+        .persist_noclobber(destination)
+        .map_err(|error| error.error)
+        .context("Не удалось сохранить экспорт: имя уже занято или диск недоступен")?;
+    Ok(())
+}
+
 /// Stream to a sibling temporary file and publish without replacing any existing path.
 /// A filtered export rescans ALL matches; it is independent of the preview result cap.
 pub fn run_export(
@@ -484,16 +518,7 @@ pub fn run_export(
     let result = (|| {
         check_control(&control)?;
         source.validate()?;
-        check_destination(&destination)?;
-        let parent = destination
-            .parent()
-            .filter(|parent| !parent.as_os_str().is_empty())
-            .unwrap_or_else(|| Path::new("."));
-        let mut temporary = tempfile::Builder::new()
-            .prefix(".exeditor-")
-            .suffix(".partial")
-            .tempfile_in(parent)
-            .context("Не удалось создать временный файл экспорта")?;
+        let mut temporary = export_file(&destination)?;
         let matcher = query.map(Matcher::new);
         let mut reader = source.cursor();
         reader.set_sequential(true);
@@ -586,16 +611,7 @@ pub fn run_export(
         }
         check_control(&control)?;
         source.validate()?;
-        temporary
-            .as_file()
-            .sync_all()
-            .context("Не удалось завершить запись экспорта")?;
-        check_control(&control)?;
-        temporary
-            .persist_noclobber(&destination)
-            .map_err(|error| error.error)
-            .context("Не удалось сохранить экспорт: имя уже занято или диск недоступен")?;
-        Ok(())
+        commit_export(temporary, &destination, &control)
     })();
     finish(&mut status, &result);
     publish(&progress, &status);

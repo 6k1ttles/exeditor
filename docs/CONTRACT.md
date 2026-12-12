@@ -1,6 +1,6 @@
 # Internal API contract
 
-Fallible operations return `anyhow::Result`. Rows and byte offsets use `u64`, columns use `usize`. Row 0 includes the header when present. The GUI treats headers as a view option. One background worker runs indexing, search or export. A separate worker opens the source and reads pages. The GUI never accesses mapped bytes.
+Fallible operations return `anyhow::Result`. Rows and byte offsets use `u64`, columns use `usize`. CSV row 0 includes the header when present. SQL row 0 is the first tuple. SQL column headings are separate metadata. One background worker runs indexing, search or export. A separate worker opens the source and reads pages. The GUI never accesses mapped bytes.
 
 ## records.rs
 
@@ -17,14 +17,24 @@ A `RecordSource` represents one table with its own index and `DeltaBuffer`. Its 
 
 `SparseIndex::new(max_entries)` creates a transient index. `SparseIndex::open(&Source)` opts into [rows.nav](ARCHITECTURE.md) with at most 8,388,608 offsets. `navigation()` reports `MemoryOnly`, `Pending`, `NativeHit`, `DigestHit`, `Saved` or `Unavailable`. Call `needs_index_job()` after preview. A validated native hit skips the scan. A short file may already be complete but still require a worker to publish the map. Only complete maps may be restored. `memory_bytes()` counts allocated offset capacity.
 
+## sql.rs
+
+`SqlDump::open(path, encoding)` builds a catalog synchronously. `SqlDump::scan(Arc<Source>, progress)` accepts an absolute-byte progress callback that can return an error to cancel. `tables()` returns handles in declaration order. The GUI opens `.sql` case-insensitively in its file worker, then displays one active table. SQL text is never executed.
+
+`SqlTable` implements `RecordSource`. `name()`, `columns()` and `row_count()` describe a table. `navigation()` returns a complete ordinal index for the grid. `SqlCursor::read_at(n)` reads tuple n, returns continuation n + 1 and reaches EOF at `row_count()`. `RecordRef::bytes` is a private length-prefixed tuple frame valid until the next seek. Call `decode` on the same table. INSERT column lists are mapped to declaration order. SQL NULL and omitted columns render as `NULL` in the text grid. Empty strings stay empty. No defaults or expressions are evaluated.
+
+Every INSERT and every group of up to 256 tuples has a restart point. Only complete SQL catalogs are published. The SQL index is session-local and independent of CSV `rows.nav`. Completed index pages share 32 MiB of RAM and overflow to an anonymous temporary file. Each table may retain a 32 KiB partial page. The directory is limited to 1,048,576 completed pages. Catalog limits are 2,048 tables, 4,096 columns per table, 4,096 source bytes per identifier and a 64 MiB schema and projection budget. The configured record limit applies to a tuple including its parentheses.
+
 ## delta.rs
 `pub type Cell = (u64,usize); pub type DeltaSnapshot = BTreeMap<Cell, Arc<str>>;`
 `DeltaBuffer::new(max_bytes: usize, history_bytes: usize)`, `set(row:u64,col:usize,original:&str,value:String)->Result<()>`, `get(row:u64,col:usize)->Option<&str>`, `undo()->bool`, `redo()->bool`, `snapshot()->DeltaSnapshot`, `len()->usize`, `is_empty()->bool`, `memory_bytes()->usize`, `history_bytes()->usize`, `can_undo()->bool`, `can_redo()->bool`, `revision()->u64`.
+`set_limits(max_bytes, history_bytes)` adjusts limits without discarding live edits or history. Table changes retain separate undo/redo stacks with shared budgets of 32 MiB for edits and 16 MiB for history.
+
 Budget covers text and conservatively estimated map/command overhead. Hard reject edits past delta cap, bounded history drops oldest undo automatically, edits matching original remove delta. Undo/redo atomic and budget safe. snapshot clones Arcs; jobs use immutable snapshot.
 
 ## jobs.rs
 
-Indexing and search use one sequential reader per operation and at most eight CPU workers. Each lane holds one block with a 256 KiB target, extended for a spanning record. The coordinator handles pause, cancellation, hashing and rate limits. Only ordered, validated blocks extend the sparse index. Search first evaluates source bytes, then recomputes edited rows using their absolute ordinals before counting or retaining matches. Export remains sequential.
+CSV indexing and search use one sequential reader per operation and at most eight CPU workers. Each lane holds one block with a 256 KiB target, extended for a spanning record. The coordinator handles pause, cancellation, hashing and rate limits. Only ordered, validated blocks extend the sparse index. Search first evaluates source bytes, then recomputes edited rows using their absolute ordinals before counting or retaining matches. Export remains sequential.
 
 `IoMode` Copy Eq enum Quiet, Balanced, Fast. `JobControl::new(mode:IoMode)->Self`, `cancel()`, `set_paused(bool)`, `set_mode(IoMode)`, `is_cancelled()->bool`, `is_paused()->bool`, `checkpoint(bytes:usize)->Result<()>`. Public functions accept `Arc<JobControl>`. Quiet 8MiB/s, Balanced 40MiB/s, Fast unlimited; checkpoint small batches with <=25ms cancellation latency while waiting.
 `JobProgress { pub bytes:u64, pub rows:u64, pub matches:u64, pub done:bool, pub error:Option<String>, pub truncated:bool }` Default Clone. `SearchQuery { pub text:String, pub column:Option<usize>, pub case_sensitive:bool }` Clone. Empty query matches all; column None scans decoded cells; unicode insensitive matching semantics lowercase.
@@ -34,8 +44,10 @@ Indexing and search use one sequential reader per operation and at most eight CP
 `run_search(source:Arc<Source>, index:Arc<RwLock<SparseIndex>>, delta:DeltaSnapshot, query:SearchQuery, max_hits:usize, control:Arc<JobControl>, state:Arc<Mutex<SearchState>>) -> Result<()>` synchronous body; updates index same pass, snapshot semantics.
 `run_export(source:Arc<Source>, delta:DeltaSnapshot, query:Option<SearchQuery>, include_header:bool, destination:PathBuf, control:Arc<JobControl>, progress:Arc<Mutex<JobProgress>>) -> Result<()>` streaming export; preserve unchanged raw rows and their original newline exactly; filtered header always row0 iff include_header. New destination only; refuse existing target incl source/hardlink/symlink, sibling tempfile then no-clobber persist, cleanup on cancel/error. Changes encoded safely in original encoding; preserve UTF8 BOM exactly once. The worker publishes the final progress including errors.
 
+`run_table_search(source, delta, query, max_hits, control, state)` processes an indexed table through its cursor. `run_sql_export(table, delta, query, destination, control, progress)` writes one new CSV with declaration headings in the selected source encoding. Both use a table-local snapshot and the same predicate. Progress counts rows and payload bytes. Filtered export scans all matching rows.
+
 ## GUI
-Page loading and whole-row edit validation are generic over `RecordSource`. The current application opens CSV sources.
+Page loading and whole-row edit validation are generic over `RecordSource`. A table switch discards the old page, filter and search results. The active table owns the displayed edit buffer. The unsaved changes prompt covers the entire dump.
 
 `src/app.rs` owns the current source, page, jobs and edits. The foreground worker reads at most 128 rows for a page. The GUI displays 12 columns at a time with 180-character cell previews. Page offsets use `u64`. The editor limits the cell to 1 MiB and validates the whole record before committing a change.
 

@@ -1,4 +1,4 @@
-//! Bounded, read-only mapping of an immutable CSV source.
+//! Bounded, read-only mapping shared by CSV readers and SQL dump cursors.
 //!
 //! Only a single 8 MiB window is mapped per reader. On Windows the handle denies
 //! writers and deletion. On Unix callers must keep the file immutable while it
@@ -77,7 +77,7 @@ impl Source {
         if options.max_record_bytes == 0 {
             bail!("Лимит размера записи должен быть больше нуля");
         }
-        let path = path.canonicalize().context("Не удалось найти CSV-файл")?;
+        let path = path.canonicalize().context("Не удалось найти файл")?;
         let mut open = OpenOptions::new();
         open.read(true);
         // Denying write/delete sharing also protects mapped pages from external
@@ -87,7 +87,7 @@ impl Source {
             use std::os::windows::fs::OpenOptionsExt;
             open.share_mode(1); // FILE_SHARE_READ
         }
-        let file = open.open(&path).context("Не удалось открыть CSV-файл")?;
+        let file = open.open(&path).context("Не удалось открыть файл")?;
         let metadata = file.metadata()?;
         if !metadata.is_file() {
             bail!("Можно открыть только обычный файл");

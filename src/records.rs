@@ -13,23 +13,24 @@ use std::sync::Arc;
 pub struct RowPosition {
     /// Zero-based ordinal, including a header when it is a physical record.
     pub row: u64,
-    /// Source-specific seek position, a byte offset for CSV.
+    /// Byte offset for CSV or table-local tuple ordinal for SQL.
     pub offset: u64,
 }
 
-/// Original payload and the continuation cursor. The payload can be owned or
-/// borrowed. It excludes the record terminator and includes any source BOM.
+/// Source-specific payload and continuation cursor. CSV exposes original
+/// record bytes, SQL exposes a transient frame for one tuple. Only decode a
+/// record through its originating table.
 #[derive(Clone, Copy, Debug)]
 pub struct Record<B = Vec<u8>> {
     /// Locator for this record in the original table.
     pub offset: u64,
     /// Locator to use for the next read, independent of the displayed order.
     pub next_offset: u64,
-    /// Encoded source bytes, before decoding and applying edits.
+    /// Encoded payload, before text decoding and applying edits.
     pub bytes: B,
 }
 
-/// A transient view of a mapped window, a split record or a worker buffer.
+/// A transient view of a mapped window or a cursor's reusable buffer.
 pub type RecordRef<'a> = Record<&'a [u8]>;
 
 /// One independent reader per consumer. A view cannot outlive a seek or remap.
