@@ -5,6 +5,8 @@ use super::{
     check_control, commit_export, export_file, finish, publish, JobControl, JobProgress, SearchHit,
     SearchQuery, SearchState, IO_BATCH, PUBLISH_INTERVAL, ROW_BATCH,
 };
+use crate::budget::MIB;
+use crate::cache::Draft;
 use crate::csv::encode_record;
 use crate::delta::DeltaSnapshot;
 use crate::filter::CompiledFilter;
@@ -22,13 +24,19 @@ fn walk<S: RecordSource>(
     source: &Arc<S>,
     delta: &DeltaSnapshot,
     matcher: Option<&CompiledFilter>,
+    mut draft: Option<&mut Draft>,
     control: &JobControl,
     status: &mut JobProgress,
     mut visit: impl FnMut(&mut JobProgress, SearchHit, Option<&[String]>) -> Result<usize>,
 ) -> Result<()> {
     check_control(control)?;
     source.validate()?;
+    let _memory = source
+        .cache_origin()
+        .map(|(file, _)| file.policy().budget.reserve(128 * MIB))
+        .transpose()?;
     let mut reader = source.cursor();
+    reader.set_sequential(true);
     let mut offset = 0;
     let mut pending = 0usize;
     loop {
@@ -37,10 +45,22 @@ fn walk<S: RecordSource>(
             break;
         };
         let row = status.rows;
-        let fields = source
-            .fields_with_edits(row, record, delta)
+        let mut fields = source
+            .decode(record)
             .with_context(|| format!("Строка {}", row + 1))?;
-        let keep = matcher.is_none_or(|m| m.matches(&fields));
+        let original = matcher.is_none_or(|m| m.matches(&fields));
+        if let Some(mask) = &mut draft {
+            mask.push(
+                source.group_weight(record),
+                record.bytes.len(),
+                u8::from(original),
+            );
+        }
+        let keep = if crate::records::apply_edits(&mut fields, row, delta)? {
+            matcher.is_none_or(|m| m.matches(&fields))
+        } else {
+            original
+        };
         status.rows += 1;
         status.matches += u64::from(keep);
         status.bytes += record.bytes.len() as u64;
@@ -75,48 +95,65 @@ pub fn run_table_search<S: RecordSource>(
         .unwrap_or_else(|e| e.into_inner())
         .begin(max_hits);
     let matcher = query.into();
-    let mut status = JobProgress::default();
-    let mut flags = Vec::with_capacity(ROW_BATCH);
-    let mut offsets = Vec::with_capacity(ROW_BATCH);
-    let mut last_publish = Instant::now();
-    let flush = |status: &JobProgress, flags: &mut Vec<u8>, offsets: &mut Vec<u64>| {
-        let first = status.rows - flags.len() as u64;
-        let result = state.lock().unwrap_or_else(|e| e.into_inner()).append(
-            first,
-            flags,
-            status.bytes,
-            |i| offsets[i],
-        );
-        flags.clear();
-        offsets.clear();
-        result
+    let run = super::cached::QueryRun {
+        table: &source,
+        index: None,
+        filter: &matcher,
+        delta: &delta,
+        control: &control,
+        state: &state,
     };
-    let mut result = walk(
-        &source,
-        &delta,
-        Some(&matcher),
-        &control,
-        &mut status,
-        |status, position, matched| {
-            flags.push(u8::from(matched.is_some()));
-            if max_hits != 0 {
-                offsets.push(position.offset);
-            }
-            if flags.len() == ROW_BATCH || last_publish.elapsed() >= PUBLISH_INTERVAL {
-                flush(status, &mut flags, &mut offsets)?;
-                last_publish = Instant::now();
-            }
-            Ok(0)
-        },
-    );
-    if !flags.is_empty() {
-        result = result.and(flush(&status, &mut flags, &mut offsets));
-    }
+    let outcome = (|| {
+        if run.replay()? {
+            return Ok(());
+        }
+        let mut draft = run.draft();
+        let mut status = JobProgress::default();
+        let mut flags = Vec::with_capacity(ROW_BATCH);
+        let mut offsets = Vec::with_capacity(ROW_BATCH);
+        let mut last_publish = Instant::now();
+        let flush = |status: &JobProgress, flags: &mut Vec<u8>, offsets: &mut Vec<u64>| {
+            let first = status.rows - flags.len() as u64;
+            let result = state.lock().unwrap_or_else(|e| e.into_inner()).append(
+                first,
+                flags,
+                status.bytes,
+                |i| offsets[i],
+            );
+            flags.clear();
+            offsets.clear();
+            result
+        };
+        let mut result = walk(
+            &source,
+            &delta,
+            Some(&matcher),
+            draft.as_mut(),
+            &control,
+            &mut status,
+            |status, position, matched| {
+                flags.push(u8::from(matched.is_some()));
+                if max_hits != 0 {
+                    offsets.push(position.offset);
+                }
+                if flags.len() == ROW_BATCH || last_publish.elapsed() >= PUBLISH_INTERVAL {
+                    flush(status, &mut flags, &mut offsets)?;
+                    last_publish = Instant::now();
+                }
+                Ok(0)
+            },
+        );
+        if !flags.is_empty() {
+            result = result.and(flush(&status, &mut flags, &mut offsets));
+        }
+        result?;
+        run.save(draft)
+    })();
     state
         .lock()
         .unwrap_or_else(|e| e.into_inner())
-        .finish(&result);
-    result
+        .finish(&outcome);
+    outcome
 }
 
 /// Export one SQL table to a new CSV. The header comes from the declaration
@@ -164,6 +201,7 @@ pub fn run_filtered_sql_export(
                 &table,
                 &delta,
                 query.as_ref(),
+                None,
                 &control,
                 &mut status,
                 |status, _, fields| {

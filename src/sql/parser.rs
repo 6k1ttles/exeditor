@@ -457,12 +457,13 @@ fn scan_with_pool(
         pool,
         ..Catalog::default()
     };
-    {
+    let digest = {
         let mut input = Lexer::new(&source, Some(&mut progress));
         catalog
             .parse(&mut input, &source)
             .with_context(|| format!("Ошибка чтения SQL около байта {}", input.position()))?;
-    }
+        input.content_digest()
+    };
     ensure!(
         !catalog.tables.is_empty(),
         "В файле нет таблиц CREATE TABLE или INSERT INTO VALUES"
@@ -470,11 +471,14 @@ fn scan_with_pool(
     let scratch = catalog.pool.finish()?;
     progress(source.len)?;
     source.validate_generation()?;
+    source.remember_digest(digest);
     let tables = catalog
         .tables
         .into_iter()
-        .map(|table| {
+        .enumerate()
+        .map(|(ordinal, table)| {
             Arc::new(SqlTable {
+                ordinal,
                 name: table.name,
                 columns: table.columns,
                 layouts: table.layouts,

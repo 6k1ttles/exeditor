@@ -4,7 +4,9 @@
 //! filtering and sorting. A locator is meaningful only in the same source
 //! generation and table. It may point past syntax separating two records.
 
+use crate::cache::TableId;
 use crate::delta::DeltaSnapshot;
+use crate::storage::Source;
 use anyhow::{Context, Result};
 use std::sync::Arc;
 
@@ -35,6 +37,9 @@ pub type RecordRef<'a> = Record<&'a [u8]>;
 
 /// One independent reader per consumer. A view cannot outlive a seek or remap.
 pub trait RecordCursor {
+    /// Hint that the consumer advances through this table in row order.
+    fn set_sequential(&mut self, _enabled: bool) {}
+
     /// Read at a known record boundary. Only end of table returns `None`.
     fn read_at(&mut self, offset: u64) -> Result<Option<RecordRef<'_>>>;
 }
@@ -44,6 +49,18 @@ pub trait RecordCursor {
 pub trait RecordSource: Send + Sync {
     /// Cursor with its own bounded read buffers.
     type Cursor: RecordCursor;
+
+    /// Persistent cache identity, available only for immutable file tables.
+    /// Adapters without a stable identity retain the streaming path.
+    fn cache_origin(&self) -> Option<(&Source, TableId)> {
+        None
+    }
+
+    /// Weight used to close a group. Both mask and column writers must use
+    /// the same boundaries, independently of edits and filter selection.
+    fn group_weight(&self, record: RecordRef<'_>) -> usize {
+        record.bytes.len()
+    }
 
     /// Verify that the underlying source still belongs to this session.
     fn validate(&self) -> Result<()>;
@@ -68,13 +85,21 @@ pub trait RecordSource: Send + Sync {
         delta: &DeltaSnapshot,
     ) -> Result<Vec<String>> {
         let mut fields = self.decode(record)?;
-        for (&(_, column), value) in delta.range((row, 0)..=(row, usize::MAX)) {
-            let field = fields
-                .get_mut(column)
-                .with_context(|| format!("Нет столбца {} в строке {}", column + 1, row + 1))?;
-            field.clear();
-            field.push_str(value);
-        }
+        apply_edits(&mut fields, row, delta)?;
         Ok(fields)
     }
+}
+
+/// Apply all changes in one pass and report whether the row was touched.
+pub(crate) fn apply_edits(fields: &mut [String], row: u64, delta: &DeltaSnapshot) -> Result<bool> {
+    let mut changed = false;
+    for (&(_, column), value) in delta.range((row, 0)..=(row, usize::MAX)) {
+        let field = fields
+            .get_mut(column)
+            .with_context(|| format!("Нет столбца {} в строке {}", column + 1, row + 1))?;
+        field.clear();
+        field.push_str(value);
+        changed = true;
+    }
+    Ok(changed)
 }

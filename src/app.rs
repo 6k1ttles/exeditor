@@ -1,8 +1,10 @@
+mod cache;
 mod conditions;
 mod page;
 mod search;
 mod table;
 
+use self::cache::{CachePanel, OpenSettings};
 use self::conditions::FilterEditor;
 use self::page::{read_bitmap_page, read_page};
 use self::table::{OpenProgress, SqlSession, Table};
@@ -91,6 +93,7 @@ enum ForegroundResult {
     Rechecked(u64, bool),
     Compiled(CompiledFilter),
     Destination(Option<PathBuf>, bool),
+    CacheFolder(bool, Option<PathBuf>),
     Noop,
 }
 
@@ -155,6 +158,7 @@ enum DiscardAction {
 }
 
 pub struct ExeditorApp {
+    cache: CachePanel,
     source: Option<Arc<Source>>,
     sql: Option<Box<SqlSession>>,
     index: SharedIndex,
@@ -245,11 +249,12 @@ fn number(value: u64) -> String {
 
 fn open_source(
     path: PathBuf,
-    options: CsvOptions,
+    options: impl Into<OpenSettings>,
     header: bool,
     cancelled: &AtomicBool,
 ) -> Result<ForegroundResult> {
-    let source = Source::open(&path, options)?;
+    let options = options.into();
+    let source = Source::open_with_policy(&path, options.csv, options.policy)?;
     let index = Arc::new(RwLock::new(SparseIndex::open(&source)));
     let mut headings = Vec::new();
     if header {
@@ -322,6 +327,7 @@ impl ExeditorApp {
         style.spacing.button_padding = egui::vec2(12.0, 7.0);
         cc.egui_ctx.set_style(style);
         Self {
+            cache: CachePanel::default(),
             source: None,
             sql: None,
             index: Arc::new(RwLock::new(SparseIndex::new(65_536))),
@@ -374,8 +380,10 @@ impl ExeditorApp {
         let cancel = Arc::new(AtomicBool::new(false));
         let worker_cancel = cancel.clone();
         let context = ctx.clone();
+        let claim = self.cache.scheduler.foreground();
         thread::spawn(move || {
             let result = task(worker_cancel);
+            drop(claim);
             let _ = sender.send(result);
             context.request_repaint();
         });
@@ -409,6 +417,7 @@ impl ExeditorApp {
     /// Discard table-local work before changing row identity. In-flight search
     /// results are isolated in their old state until the worker exits.
     fn reset_view(&mut self) {
+        self.cache.switch();
         if let Some(job) = &self.background {
             job.control.cancel();
         }
@@ -469,10 +478,13 @@ impl ExeditorApp {
     }
 
     fn open_now(&mut self, path: Option<PathBuf>, ctx: &egui::Context) {
-        let options = self.options();
+        let options = self.cache.options(self.options());
         let header = self.header;
         self.notice = "Открытие файла…".into();
-        let progress = Arc::new(OpenProgress::default());
+        let progress = Arc::new(OpenProgress {
+            policy: options.policy.clone(),
+            ..Default::default()
+        });
         let worker_progress = progress.clone();
         self.spawn_foreground(ctx, move |cancel| {
             let path = path.or_else(|| {
@@ -488,7 +500,7 @@ impl ExeditorApp {
                         .extension()
                         .is_some_and(|ext| ext.eq_ignore_ascii_case("sql")) =>
                 {
-                    table::open_sql(path, options.encoding, &cancel, &worker_progress)
+                    table::open_sql(path, options.csv.encoding, &cancel, &worker_progress)
                 }
                 Some(path) => open_source(path, options, header, &cancel),
                 None => Ok(ForegroundResult::Noop),
@@ -572,7 +584,9 @@ impl ExeditorApp {
         let worker_progress = progress.clone();
         let worker_search = search.clone();
         let context = ctx.clone();
+        let claim = self.cache.scheduler.job();
         let handle = thread::spawn(move || {
+            let _claim = claim;
             let result = match task {
                 JobTask::Index { source, index } => jobs::run_index(
                     source,
@@ -748,6 +762,11 @@ impl ExeditorApp {
                         Err(error) => {
                             self.error = Some(format!("{error:#}"));
                         }
+                    }
+                }
+                Ok(ForegroundResult::CacheFolder(hot, path)) => {
+                    if let Some(path) = path {
+                        self.cache.set_folder(hot, path);
                     }
                 }
                 Ok(ForegroundResult::Destination(Some(destination), filtered)) => {
@@ -1248,6 +1267,7 @@ impl ExeditorApp {
                 .color(MUTED),
         );
         ui.add_space(10.0);
+        self.cache.status(ui);
         let scope = if self.sql.is_some() {
             "в таблице"
         } else if complete {
@@ -1612,6 +1632,7 @@ impl ExeditorApp {
     fn dialogs(&mut self, ctx: &egui::Context) {
         if self.settings {
             let mut open = true;
+            let mut pick = None;
             egui::Window::new("Открытие CSV и SQL").open(&mut open).resizable(false).collapsible(false).default_width(450.0).show(ctx, |ui| {
                 ui.label("Для SQL выберите кодировку. Имена столбцов читаются из дампа.");
                 ui.add_space(10.0);
@@ -1634,7 +1655,13 @@ impl ExeditorApp {
                 ui.label(RichText::new("Кавычки, экранированные кавычки и переносы строк внутри ячеек поддерживаются. Лимит записи: 8 МиБ; столбцов: 4096.").color(MUTED));
                 ui.add_space(10.0);
                 ui.label(RichText::new("Не изменяйте и не обрезайте открытый файл другой программой. Редактор сохраняет изменения через экспорт в новый файл.").color(MUTED));
+                ui.add_enabled_ui(self.foreground.is_none(), |ui| {
+                    pick = self.cache.settings(ui);
+                });
             });
+            if let Some(hot) = pick {
+                self.pick_cache_folder(ctx, hot);
+            }
             self.settings = open;
         }
         let mut validate = None;
@@ -1838,6 +1865,7 @@ impl ExeditorApp {
 impl eframe::App for ExeditorApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.poll(ctx);
+        self.poll_cache(ctx);
         if let Some(path) = self.startup_path.take() {
             self.request_open(Some(path), ctx);
         }
@@ -1863,12 +1891,13 @@ impl eframe::App for ExeditorApp {
             } else {
                 self.allow_close = true;
                 self.closing = true;
-                if self.background.is_some() || self.foreground.is_some() {
+                if self.background.is_some() || self.foreground.is_some() || self.cache.active() {
                     ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
                 }
             }
         }
         if self.closing {
+            self.cache.cancel();
             self.pending_job = None;
             self.pending_page = false;
             self.pending_filter = None;
@@ -1878,7 +1907,7 @@ impl eframe::App for ExeditorApp {
             if let Some(job) = &self.foreground {
                 job.cancel.store(true, Ordering::Relaxed);
             }
-            if self.background.is_none() && self.foreground.is_none() {
+            if self.background.is_none() && self.foreground.is_none() && !self.cache.active() {
                 ctx.send_viewport_cmd(egui::ViewportCommand::Close);
             }
             self.notice = "Завершение фоновых операций…".into();
@@ -1903,7 +1932,11 @@ impl eframe::App for ExeditorApp {
                 }
             });
         self.dialogs(ctx);
-        if self.background.is_some() || self.foreground.is_some() || self.closing {
+        if self.background.is_some()
+            || self.foreground.is_some()
+            || self.cache.active()
+            || self.closing
+        {
             ctx.request_repaint_after(Duration::from_millis(100));
         }
     }
@@ -1911,6 +1944,7 @@ impl eframe::App for ExeditorApp {
 
 impl Drop for ExeditorApp {
     fn drop(&mut self) {
+        self.cache.cancel();
         if let Some(job) = &self.background {
             job.control.cancel();
         }

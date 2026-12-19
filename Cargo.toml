@@ -14,6 +14,7 @@ anyhow = "1"
 blake3 = { version = "1", features = ["pure"] }
 memmap2 = "0.9"
 memchr = "2"
+lz4_flex = { version = "=0.14.0", default-features = false, features = ["std", "safe-encode", "safe-decode", "checked-decode"] }
 regex = "1"
 encoding_rs = "0.8"
 tempfile = "3"

@@ -6,7 +6,7 @@ use anyhow::Context;
 use eframe::egui::{self, RichText};
 use exeditor::{
     filter::{CompiledFilter, Operator},
-    jobs::{SearchQuery, SearchState},
+    jobs::{SearchOrigin, SearchQuery, SearchState},
     records::{RecordCursor, RecordSource},
 };
 use std::sync::{atomic::Ordering, Arc, Mutex};
@@ -64,12 +64,13 @@ impl ExeditorApp {
         let Some(state) = &self.search_state else {
             return;
         };
-        let (count, done, partial) = {
+        let (count, done, partial, origin) = {
             let state = state.lock().unwrap_or_else(|p| p.into_inner());
             (
                 state.bitmap.count(),
                 state.progress.done,
                 state.progress.error.is_some(),
+                state.origin,
             )
         };
         if self.search_revision != self.delta.revision() {
@@ -103,7 +104,17 @@ impl ExeditorApp {
         } else {
             "совпадений · поиск продолжается"
         };
-        ui.label(RichText::new(status).small().color(MUTED));
+        let path = match origin {
+            SearchOrigin::Source => "исходник",
+            SearchOrigin::Columns => "колонки",
+            SearchOrigin::Mask => "маска HDD",
+            SearchOrigin::HotMask => "маска SSD",
+        };
+        ui.label(
+            RichText::new(format!("{status} · {path}"))
+                .small()
+                .color(MUTED),
+        );
         if self.search.dirty {
             ui.weak("Сетка и экспорт используют предыдущий фильтр. Нажмите «Найти строки» для обновления.");
         }

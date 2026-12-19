@@ -15,6 +15,14 @@ pub(crate) mod scan;
 impl RecordSource for Source {
     type Cursor = Reader;
 
+    fn cache_origin(&self) -> Option<(&Source, crate::cache::TableId)> {
+        Some((self, crate::cache::TableId::Csv))
+    }
+
+    fn group_weight(&self, record: RecordRef<'_>) -> usize {
+        (record.next_offset - record.offset) as usize
+    }
+
     fn validate(&self) -> Result<()> {
         Source::validate(self)
     }

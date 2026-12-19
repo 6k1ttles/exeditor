@@ -40,6 +40,9 @@ impl<'a> Lexer<'a> {
     pub fn new(file: &Arc<Source>, progress: Option<&'a mut dyn FnMut(u64) -> Result<()>>) -> Self {
         let mut reader = file.reader();
         reader.set_sequential(progress.is_some());
+        if progress.is_some() {
+            reader.track_generation();
+        }
         Self {
             reader,
             length: file.len,
@@ -53,6 +56,14 @@ impl<'a> Lexer<'a> {
             text: Vec::new(),
             limit: u64::MAX,
         }
+    }
+
+    pub fn set_sequential(&mut self, enabled: bool) {
+        self.reader.set_sequential(enabled);
+    }
+
+    pub fn content_digest(&self) -> Option<blake3::Hash> {
+        self.reader.content_digest()
     }
 
     pub fn position(&self) -> u64 {

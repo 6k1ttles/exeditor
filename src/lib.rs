@@ -1,4 +1,6 @@
 pub mod bitmap;
+pub mod budget;
+pub mod cache;
 pub mod csv;
 pub mod delta;
 pub mod filter;

@@ -5,6 +5,8 @@
 //! is open: metadata checks detect normal changes, but cannot make `mmap` safe
 //! against a concurrent truncate between a check and a page fault.
 
+use crate::budget::{Reservation, MIB};
+use crate::cache::DiskPolicy;
 use crate::csv::scan::RecordScanner;
 use crate::records::{RecordCursor, RecordRef};
 use anyhow::{bail, Context, Result};
@@ -12,7 +14,7 @@ use memmap2::{Mmap, MmapOptions};
 use std::{
     fs::{File, Metadata, OpenOptions},
     path::{Path, PathBuf},
-    sync::Arc,
+    sync::{Arc, OnceLock},
     time::SystemTime,
 };
 
@@ -58,6 +60,11 @@ pub struct Source {
     pub len: u64,
     pub options: CsvOptions,
     file: File,
+    policy: DiskPolicy,
+    digest: OnceLock<blake3::Hash>,
+    // Covers the resident navigation/catalog, edits, history, page and
+    // foreground scratch space. Search and build buffers are separate.
+    _resident: Reservation,
     modified: Option<SystemTime>,
     /// Opaque file-system change token. Volumes without one use a content digest.
     pub(crate) version: Option<blake3::Hash>,
@@ -68,6 +75,19 @@ pub struct Source {
 impl Source {
     /// Open a handle and read metadata only; opening never scans the file.
     pub fn open(path: &Path, options: CsvOptions) -> Result<Arc<Self>> {
+        Self::open_with_policy(path, options, DiskPolicy::default())
+    }
+
+    /// Keep a single policy and memory ledger for the lifetime of the handle.
+    pub fn open_with_policy(
+        path: &Path,
+        options: CsvOptions,
+        policy: DiskPolicy,
+    ) -> Result<Arc<Self>> {
+        let resident = policy
+            .budget
+            .reserve(208 * MIB)
+            .or_else(|_| policy.budget.heavy(208 * MIB))?;
         if options.delimiter == 0
             || options.delimiter >= 128
             || matches!(options.delimiter, b'"' | b'\r' | b'\n')
@@ -98,11 +118,36 @@ impl Source {
             len: metadata.len(),
             options,
             file,
+            policy,
+            digest: OnceLock::new(),
+            _resident: resident,
             modified: metadata.modified().ok(),
             version,
             #[cfg(unix)]
             identity: version::identity(&metadata),
         }))
+    }
+
+    /// Disk roots and the shared engine budget used for this document.
+    pub fn policy(&self) -> &DiskPolicy {
+        &self.policy
+    }
+
+    /// Only a complete sequential scan can supply a portable generation.
+    pub(crate) fn remember_digest(&self, digest: Option<blake3::Hash>) {
+        if let Some(value) = digest {
+            let _ = self.digest.set(value);
+        }
+    }
+
+    pub(crate) fn cache_generation(&self) -> Option<blake3::Hash> {
+        let mut hash = blake3::Hasher::new();
+        hash.update(b"exeditor/table-v1");
+        hash.update(self.navigation_signature().as_bytes());
+        if self.version.is_none() {
+            hash.update(self.digest.get()?.as_bytes());
+        }
+        Some(hash.finalize())
     }
 
     pub fn reader(self: &Arc<Self>) -> Reader {
@@ -192,6 +237,13 @@ pub struct Reader {
 }
 
 impl Reader {
+    /// SQL catalog scans read the entire file in order, just like CSV indexing.
+    pub(crate) fn track_generation(&mut self) {
+        if self.source.version.is_none() {
+            self.digest = Some(Box::default());
+        }
+    }
+
     /// Start hashing at byte zero, including any prefix already visited by the GUI.
     /// Subsequent mappings extend the digest during the normal sequential scan.
     pub(crate) fn hash_prefix(
@@ -320,6 +372,10 @@ impl Reader {
 }
 
 impl RecordCursor for Reader {
+    fn set_sequential(&mut self, enabled: bool) {
+        Reader::set_sequential(self, enabled);
+    }
+
     /// Borrow the mapped bytes for a single-window record. Only a crossing
     /// record needs to be copied before the reader releases the old mapping.
     fn read_at(&mut self, offset: u64) -> Result<Option<RecordRef<'_>>> {

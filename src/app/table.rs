@@ -5,6 +5,7 @@ use super::{preview, read_page, DeltaBuffer, ForegroundResult, Opened, PageReque
 use super::{DELTA_BYTES, HISTORY_BYTES};
 use anyhow::{bail, Result};
 use exeditor::{
+    cache::{DiskPolicy, TableId},
     records::{RecordCursor, RecordRef, RecordSource},
     sql::{SqlCursor, SqlDump, SqlTable},
     storage::{CsvOptions, Encoding, Reader, Source},
@@ -26,6 +27,13 @@ pub(super) enum Cursor {
 }
 
 impl RecordCursor for Cursor {
+    fn set_sequential(&mut self, enabled: bool) {
+        match self {
+            Self::Csv(cursor) => cursor.set_sequential(enabled),
+            Self::Sql(cursor) => cursor.set_sequential(enabled),
+        }
+    }
+
     fn read_at(&mut self, offset: u64) -> Result<Option<RecordRef<'_>>> {
         match self {
             Self::Csv(cursor) => cursor.read_at(offset),
@@ -36,6 +44,20 @@ impl RecordCursor for Cursor {
 
 impl RecordSource for Table {
     type Cursor = Cursor;
+
+    fn cache_origin(&self) -> Option<(&Source, TableId)> {
+        match self {
+            Self::Csv(source) => source.cache_origin(),
+            Self::Sql(table) => table.cache_origin(),
+        }
+    }
+
+    fn group_weight(&self, record: RecordRef<'_>) -> usize {
+        match self {
+            Self::Csv(source) => source.group_weight(record),
+            Self::Sql(table) => table.group_weight(record),
+        }
+    }
 
     fn validate(&self) -> Result<()> {
         match self {
@@ -75,6 +97,7 @@ impl RecordSource for Table {
 
 #[derive(Default)]
 pub(super) struct OpenProgress {
+    pub policy: DiskPolicy,
     pub length: AtomicU64,
     pub scanned: AtomicU64,
 }
@@ -156,12 +179,13 @@ pub(super) fn open_sql(
     cancelled: &AtomicBool,
     progress: &OpenProgress,
 ) -> Result<ForegroundResult> {
-    let source = Source::open(
+    let source = Source::open_with_policy(
         &path,
         CsvOptions {
             encoding,
             ..CsvOptions::default()
         },
+        progress.policy.clone(),
     )?;
     progress.length.store(source.len, Ordering::Relaxed);
     let dump = SqlDump::scan(source.clone(), |offset| {

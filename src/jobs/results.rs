@@ -1,8 +1,9 @@
 //! Ordered publication is the only point where the immutable job snapshot
 //! meets newer edits. The bitmap and its counts always describe the same prefix.
 
-use super::{JobProgress, SearchHit};
+use super::{JobProgress, SearchHit, SearchOrigin};
 use crate::bitmap::MatchBitmap;
+use crate::budget::{Budget, Reservation, MIB};
 use anyhow::{ensure, Result};
 use std::collections::BTreeMap;
 
@@ -18,11 +19,26 @@ pub struct SearchState {
     pub progress: JobProgress,
     pub hits: Vec<SearchHit>,
     pub bitmap: MatchBitmap,
+    pub origin: SearchOrigin,
+    _memory: Option<Reservation>,
     preview: usize,
     pending: BTreeMap<u64, bool>,
 }
 
 impl SearchState {
+    /// Keep the bitmap, preview and live-edit directory charged for as long
+    /// as the presentation layer retains this generation.
+    pub(super) fn admit(&mut self, budget: &Budget) -> Result<()> {
+        self._memory = Some(budget.reserve(
+            crate::bitmap::BITMAP_BUDGET + 8 * MIB + self.preview * size_of::<SearchHit>(),
+        )?);
+        Ok(())
+    }
+
+    pub(super) fn remaining(&self) -> usize {
+        self.preview - self.hits.len()
+    }
+
     pub(super) fn begin(&mut self, max_hits: usize) {
         // A newly queued generation may already have edits made while the
         // preceding job was shutting down. Never discard these on startup.

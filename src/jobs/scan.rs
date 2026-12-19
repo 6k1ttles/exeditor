@@ -220,7 +220,27 @@ pub(super) fn run(
     } else {
         lanes
     };
-    if lanes == 1 || source.len - offset <= IO_BATCH as u64 {
+    // Admit the peak for each lane before allocating its first reusable
+    // block. Indexing has no cell decoder. A search also needs Unicode,
+    // regex and folding scratch space per worker.
+    let budget = &source.policy().budget;
+    let wanted = lanes.min((source.len - offset).div_ceil(IO_BATCH as u64) as usize);
+    let mut tickets = Vec::with_capacity(wanted);
+    for _ in 0..wanted {
+        let record = source.options.max_record_bytes;
+        let ticket = if matcher.is_some() {
+            budget.reserve(record.saturating_mul(7).saturating_add(12 * super::MIB))
+        } else {
+            budget.heavy(record.saturating_add(8 * super::MIB))
+        };
+        match ticket {
+            Ok(slot) => tickets.push(slot),
+            Err(_) if !tickets.is_empty() => break,
+            Err(error) => return Err(error),
+        }
+    }
+    let lanes = tickets.len();
+    if lanes == 1 {
         let mut block = Block::default();
         let mut scratch = Vec::new();
         while offset < source.len {
@@ -342,7 +362,7 @@ mod tests {
     fn csv_search_merges_live_edits_and_undo_redo_on_both_sides_of_publication() {
         use crate::delta::DeltaBuffer;
         use crate::filter::{Condition, Operator};
-        use crate::jobs::{run_search, SearchState};
+        use crate::jobs::{run_search, SearchOrigin, SearchState};
         use crate::records::RecordCursor;
 
         const TIMEOUT: Duration = Duration::from_secs(5);
@@ -401,7 +421,7 @@ mod tests {
                 let _ = gate.lock().unwrap().recv_timeout(TIMEOUT);
             }
         }));
-        let index = Arc::new(RwLock::new(SparseIndex::new(1024)));
+        let index = Arc::new(RwLock::new(SparseIndex::open(&source)));
         let worker = thread::spawn({
             let (source, plan, state) = (source.clone(), plan.clone(), state.clone());
             move || run_search(source, index, launch, plan, 0, Arc::new(control), state)
@@ -453,5 +473,36 @@ mod tests {
         assert_eq!(state.bitmap.count(), state.progress.matches);
         assert!(state.progress.done);
         assert!(state.hits.is_empty());
+        drop(state);
+
+        let reopened = Source::open(&path, CsvOptions::default()).unwrap();
+        let index = Arc::new(RwLock::new(SparseIndex::open(&reopened)));
+        let control = Arc::new(JobControl::new(IoMode::Fast));
+        if index.read().unwrap().needs_index_job() {
+            run_index(
+                reopened.clone(),
+                index.clone(),
+                control.clone(),
+                Arc::default(),
+            )
+            .unwrap();
+        }
+        let clean = Arc::<Mutex<SearchState>>::default();
+        run_search(
+            reopened,
+            index,
+            Default::default(),
+            plan,
+            0,
+            control,
+            clean.clone(),
+        )
+        .unwrap();
+        let clean = clean.lock().unwrap();
+        assert_eq!(clean.origin, SearchOrigin::Mask);
+        assert_eq!(clean.bitmap.get(64), Some(true));
+        assert_eq!(clean.bitmap.get(65), Some(true));
+        assert_eq!(clean.bitmap.get(future), Some(false));
+        assert_eq!(clean.bitmap.count(), 2 * rows_per_block - 1);
     }
 }

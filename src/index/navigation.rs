@@ -2,6 +2,7 @@
 //! become visible, using a sibling temporary file and an atomic replacement.
 
 use super::{NavigationStatus, SparseIndex, INITIAL_STRIDE, MAX_ANCHORS};
+use crate::cache::Paths;
 use crate::storage::Source;
 use anyhow::{ensure, Result};
 use std::fs::{self, File};
@@ -14,20 +15,24 @@ const CHECKSUM_BYTES: usize = 32;
 const MAX_SIZE: usize = HEADER_BYTES + MAX_ANCHORS * 8 + CHECKSUM_BYTES;
 
 fn directory(source: &Source) -> PathBuf {
-    source
-        .path
-        .with_file_name(".exeditor")
-        .join(source.navigation_key().to_hex().as_str())
+    Paths::new(source).primary
 }
 
 /// Validate all lengths before allocating the offset vector. Corrupt, missing
 /// or incompatible sidecars are ordinary cache misses.
 pub(super) fn load(source: &Source) -> Option<(SparseIndex, [u8; 32])> {
-    let mut file = File::open(directory(source).join("rows.nav")).ok()?;
+    Paths::new(source)
+        .candidates("rows.nav")
+        .find_map(|path| load_at(source, path))
+}
+
+fn load_at(source: &Source, path: PathBuf) -> Option<(SparseIndex, [u8; 32])> {
+    let mut file = File::open(path).ok()?;
     let size = usize::try_from(file.metadata().ok()?.len()).ok()?;
     if !(HEADER_BYTES + CHECKSUM_BYTES..=MAX_SIZE).contains(&size) {
         return None;
     }
+    let _memory = source.policy().budget.heavy(2 * size).ok()?;
     let mut bytes = vec![0; size];
     file.read_exact(&mut bytes).ok()?;
     decode(source, &bytes)
@@ -100,6 +105,7 @@ impl SparseIndex {
         reader.set_sequential(true);
         reader.hash_prefix(source.len, checkpoint)?;
         source.validate()?;
+        source.remember_digest(reader.content_digest());
         if reader.content_digest() != Some(digest.into()) {
             return Ok(None);
         }
@@ -131,6 +137,7 @@ impl SparseIndex {
 
         let dir = directory(source);
         fs::create_dir_all(&dir)?;
+        let dir = dir.canonicalize()?;
         let mut temporary = tempfile::Builder::new()
             .suffix(".partial")
             .tempfile_in(&dir)?;

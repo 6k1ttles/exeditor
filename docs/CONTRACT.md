@@ -1,12 +1,24 @@
 # Internal API contract
 
-Fallible operations return `anyhow::Result`. Rows and byte offsets use `u64`, columns use `usize`. CSV row 0 includes the header when present. SQL row 0 is the first tuple. SQL column headings are separate metadata. One background worker runs indexing, search or export. A separate worker opens the source and reads pages. The GUI never accesses mapped bytes.
+Fallible operations return `anyhow::Result`. Rows and byte offsets use `u64`, columns use `usize`. CSV row 0 includes the header when present. SQL row 0 is the first tuple. SQL column headings are separate metadata. One worker runs indexing, search or export. A separate worker opens the source and reads pages. A low-priority column builder yields to both. The GUI never accesses mapped bytes.
 
 ## records.rs
 
 A `RecordSource` represents one table with its own index and `DeltaBuffer`. Its `cursor` method creates an independent `RecordCursor`. Read at a known locator with `read_at(offset)` and continue at `next_offset` until `None`. `end_offset()` is the terminal locator. Call `validate()` before using a session.
 
 `Record<B = Vec<u8>>` carries `offset`, `next_offset` and the encoded payload `bytes`. `RecordRef<'_>` borrows the payload until the cursor advances. `RowPosition { row, offset }` pairs a stable original ordinal with a locator. Filtering and sorting preserve this identity within the table. `decode` reads original cells, `fields_with_edits` applies a snapshot by ordinal, and `validate_fields` checks a complete proposed edit.
+
+`RecordCursor::set_sequential(bool)` is an optional read-ahead hint. `RecordSource::cache_origin()` defaults to `None` for transient adapters. A persistent implementation returns its immutable `Source` and `TableId`. `group_weight(record)` must be identical for mask capture and column construction.
+
+## budget.rs and cache.rs
+
+`Source::open_with_policy(path, options, DiskPolicy)` captures the roots, quotas and shared `Budget` for one handle. `Source::open` uses a fresh default policy. Clone one policy for concurrent documents in one engine. `Budget::reserve(bytes)` returns an RAII reservation or fails before allocation. `used()` reports admitted bytes. The base allowance is 768 MiB. Indexing and construction can use another 640 MiB. The ledger covers conservative working-set estimates, excluding OS file cache and unrelated GUI allocations.
+
+`DiskPolicy.hdd` defaults to the source directory. The primary namespace is `.exeditor/<navigation key>`. `ssd` optionally names an existing folder. `file_quota` and `total_quota` default to 768 MiB and 8 GiB respectively, in bytes. Hot copies use a locked `.exeditor-hot-v1` namespace, grouped by source path across dialects and SQL tables. Admission includes existing files, partial writes and the complete new temporary object. Quota changes govern new writes. No source or column pack is mirrored.
+
+Call `cache::build(Arc<S>, rows, &IoScheduler, &JobControl, &BuildProgress)` after navigation is complete, using the original row count. CSV uses `SparseIndex::open` and `run_index`. SQL uses `SqlDump::scan` and a table handle. The generation requires a native version or a verified full-file digest. Its table identity includes the SQL declaration ordinal. The manifest commits an immutable `groups.dir` and HDD-only `columns.pack`. Groups contain up to 65,536 records and target 8 MiB of logical payload. One large record may occupy a group. Directory size is limited to 48 MiB.
+
+Use `IoScheduler::foreground()` and `job()` claims for interactive operations. The writer checks for active claims and post-scroll cooldown between chunks. The controller also pauses regular jobs for foreground reads. `BuildOutcome` distinguishes reuse and successful hot metadata publication. Cache errors leave the original table usable.
 
 ## storage.rs / csv.rs / index.rs
 `Encoding` Copy enum Utf8, Windows1251. `CsvOptions { delimiter: u8, encoding: Encoding, max_record_bytes: usize }` Clone + Default (comma, UTF8, 8 MiB).
@@ -49,7 +61,7 @@ CSV indexing and search use one sequential reader per operation and at most eigh
 `IoMode` Copy Eq enum Quiet, Balanced, Fast. `JobControl::new(mode:IoMode)->Self`, `cancel()`, `set_paused(bool)`, `set_mode(IoMode)`, `is_cancelled()->bool`, `is_paused()->bool`, `checkpoint(bytes:usize)->Result<()>`. Public functions accept `Arc<JobControl>`. Quiet 8MiB/s, Balanced 40MiB/s, Fast unlimited; checkpoint small batches with <=25ms cancellation latency while waiting.
 `JobProgress { pub bytes:u64, pub rows:u64, pub matches:u64, pub done:bool, pub error:Option<String>, pub truncated:bool }` Default Clone. `SearchQuery { pub text:String, pub column:Option<usize>, pub case_sensitive:bool }` Clone. Empty query matches all; column None scans decoded cells; unicode insensitive matching semantics lowercase.
 `SearchHit` re-exports `records::RowPosition` with the same fields and struct literal syntax.
-`SearchState::default()` owns public `progress: JobProgress`, `hits: Vec<SearchHit>` and `bitmap: MatchBitmap`. Use one fresh `Arc<Mutex<SearchState>>` per query. `max_hits` limits the legacy offset preview to at most 1,048,576 positions. `progress.truncated` refers only to the preview. The bitmap and `progress.matches` cover all published rows. A failed or cancelled search retains its published prefix with an explicit error.
+`SearchState::default()` owns public `progress: JobProgress`, `origin: SearchOrigin`, `hits: Vec<SearchHit>` and `bitmap: MatchBitmap`. Use one fresh `Arc<Mutex<SearchState>>` per query. `max_hits` limits the legacy offset preview to at most 1,048,576 positions. `progress.truncated` refers only to the preview. The bitmap and `progress.matches` cover all published rows. A failed or cancelled search retains its published prefix with an explicit error.
 
 With `max_hits = 0`, `SearchState::revise(row, matched)` patches a published row or supersedes the pending decision for an unscanned row. Re-evaluate the whole row with the applied predicate and the latest edits first. The desktop app restarts from a fresh snapshot if its 65,536 pending-row budget fills.
 `run_index(source:Arc<Source>, index:Arc<RwLock<SparseIndex>>, control:Arc<JobControl>, progress:Arc<Mutex<JobProgress>>) -> Result<()>` continues a contiguous prefix or verifies a cached BLAKE3 digest in the worker. Both index and search can publish a complete map on EOF. Persistence failures preserve in-memory navigation.
@@ -60,9 +72,11 @@ With `max_hits = 0`, `SearchState::revise(row, matched)` patches a published row
 
 `run_filtered_export` and `run_filtered_sql_export` use the corresponding export signatures with `Option<CompiledFilter>`. They evaluate the full current snapshot independently of bitmap progress or preview limits.
 
+`SearchOrigin` reports `HotMask`, `Mask`, `Columns` or `Source`. Persistent searches try a validated query mask, then projected columns, then the original source. Invalid selected blocks fall back to their original groups. Masks use the versioned table and predicate key and capture source decisions before edits. Capture is optional and bounded to 80 MiB. Replay replaces each touched row with its whole edited predicate result before applying later live decisions. `SparseIndex::new` retains transient CSV behavior.
+
 ## GUI
 Page loading and whole-row edit validation are generic over `RecordSource`. A table switch discards the old page, filter and search results. The active table owns the displayed edit buffer. The unsaved changes prompt covers the entire dump.
 
 `src/app.rs` owns the current source, page, jobs and edits. The foreground worker decodes up to 128 visible rows per page, seeking via sparse CSV anchors or SQL ordinals. The grid selects ordinals from the bitmap without retaining offsets for all matches. Applying a valid draft replaces the result generation. Invalid patterns preserve the last applied predicate. Edits, undo and redo update membership by original row, including when the filtered view is hidden. The GUI displays 12 columns at a time with 180-character cell previews. Page offsets use `u64`. The editor limits the cell to 1 MiB and validates the whole record before committing a change.
 
-The default mode is `Balanced`. A replacement background job waits for the previous worker to exit after cancellation. Opening another document drops pending requests for the old one. A restored navigation map is independent of unsaved edits. Search uses a launch snapshot plus live row revisions. Export uses the applied predicate and a fixed snapshot taken when the destination is accepted. Opening a document or closing the window prompts before discarding edits.
+Cache folder and quota choices apply to subsequent opens in this session. Switching SQL tables cancels the previous builder. The default mode is `Balanced`. A replacement background job waits for the previous worker to exit after cancellation. Opening another document drops pending requests for the old one. A restored navigation map is independent of unsaved edits. Search uses a launch snapshot plus live row revisions. Export uses the applied predicate and a fixed snapshot taken when the destination is accepted. Opening a document or closing the window prompts before discarding edits.

@@ -1,13 +1,16 @@
 //! Cancellable jobs with a single ordered reader per background operation.
 //! CSV blocks are decoded in parallel. Export keeps a sequential writer.
 
+mod cached;
 mod results;
 mod scan;
 mod table;
 
+pub use cached::SearchOrigin;
 pub use results::SearchState;
 pub use table::{run_filtered_sql_export, run_sql_export, run_table_search};
 
+use crate::cache::Paths;
 use crate::csv::{encode_record, UTF8_BOM};
 use crate::delta::DeltaSnapshot;
 use crate::filter::CompiledFilter;
@@ -175,7 +178,9 @@ fn finish_index(
     control: &JobControl,
 ) -> Result<()> {
     check_control(control)?;
-    source.validate()?;
+    source.validate_generation()?;
+    source.remember_digest(reader.content_digest());
+    let memory = source.policy().budget.heavy(132 * MIB);
     let snapshot = {
         let mut current = index.write().unwrap_or_else(|e| e.into_inner());
         if current.scanned_bytes() != source.len {
@@ -185,9 +190,18 @@ fn finish_index(
         if current.navigation() != NavigationStatus::Pending {
             return Ok(());
         }
+        // Persistence must never turn a completed search into an error.
+        if memory.is_err() {
+            current.record_persistence(false);
+            return Ok(());
+        }
         current.clone()
     };
     let saved = snapshot.persist(source, reader.content_digest()).is_ok();
+    if saved {
+        let _ = Paths::new(source).mirror("rows.nav", || check_control(control));
+        check_control(control)?;
+    }
     index
         .write()
         .unwrap_or_else(|e| e.into_inner())
@@ -288,6 +302,18 @@ pub fn run_search(
     let result = (|| {
         source.validate()?;
         let matcher = query.into();
+        let query = cached::QueryRun {
+            table: &source,
+            index: Some(&index),
+            filter: &matcher,
+            delta: &delta,
+            control: &control,
+            state: &state,
+        };
+        if query.replay()? {
+            return Ok(());
+        }
+        let mut draft = query.draft();
         let mut reader = source.reader();
         reader.set_sequential(true);
         let (building, pending) = {
@@ -307,6 +333,14 @@ pub fn run_search(
             RowPosition::default(),
             Some(&matcher),
             |first, block| {
+                if let Some(mask) = &mut draft {
+                    let mut start = first.offset;
+                    for (&end, &matched) in block.ends.iter().zip(&block.selected) {
+                        let weight = (end - start) as usize;
+                        mask.push(weight, weight, matched);
+                        start = end;
+                    }
+                }
                 block.overlay(first.row, &source, &matcher, &delta, &control)?;
                 if building {
                     index
@@ -325,10 +359,11 @@ pub fn run_search(
             },
         )?;
         if building {
-            finish_index(&source, &index, &reader, &control)
+            finish_index(&source, &index, &reader, &control)?;
         } else {
-            source.validate()
+            source.validate()?;
         }
+        query.save(draft)
     })();
     state
         .lock()
@@ -414,6 +449,7 @@ pub fn run_filtered_export(
     let result = (|| {
         check_control(&control)?;
         source.validate()?;
+        let _memory = source.policy().budget.reserve(128 * MIB)?;
         let mut temporary = export_file(&destination)?;
         let mut reader = source.cursor();
         reader.set_sequential(true);

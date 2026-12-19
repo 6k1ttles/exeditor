@@ -46,6 +46,7 @@ impl SqlDump {
 /// A table-local record source. Locator N denotes tuple N, even when adjacent
 /// rows reside in different statements separated by unrelated tables.
 pub struct SqlTable {
+    ordinal: usize,
     source: Arc<Source>,
     name: String,
     columns: Vec<String>,
@@ -112,6 +113,10 @@ pub struct SqlCursor {
 }
 
 impl RecordCursor for SqlCursor {
+    fn set_sequential(&mut self, enabled: bool) {
+        self.input.set_sequential(enabled);
+    }
+
     /// Sequential reads stay within the current VALUES run. A random seek
     /// starts at a known tuple and skips at most 255 preceding tuples.
     fn read_at(&mut self, offset: u64) -> Result<Option<RecordRef<'_>>> {
@@ -169,6 +174,15 @@ fn read_u32(bytes: &mut &[u8]) -> Result<u32> {
 
 impl RecordSource for SqlTable {
     type Cursor = SqlCursor;
+
+    fn cache_origin(&self) -> Option<(&Source, crate::cache::TableId)> {
+        Some((&self.source, crate::cache::TableId::Sql(self.ordinal)))
+    }
+
+    fn group_weight(&self, record: RecordRef<'_>) -> usize {
+        // Omitted columns still materialize a displayed NULL for every row.
+        record.bytes.len().max(self.columns.len() * 4)
+    }
 
     fn validate(&self) -> Result<()> {
         self.source.validate()

@@ -3,6 +3,9 @@
 //! Compile once for the scan, subsequent single-row edits and filtered export.
 
 mod decimal;
+mod projection;
+
+pub(crate) use projection::Projection;
 
 use self::decimal::Decimal;
 use crate::csv::{MAX_FIELDS, UTF8_BOM};
@@ -22,6 +25,7 @@ const MAX_REGEXES: usize = 8;
 /// Equality preserves textual distinctions such as leading zeros. Ordering
 /// uses exact decimals for a numeric operand and lexical order otherwise.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[repr(u8)]
 pub enum Operator {
     #[default]
     Contains,
