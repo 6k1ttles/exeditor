@@ -1,9 +1,13 @@
 //! An immutable, table-independent disjunction of conjunctions. Conditions
-//! operate on individual decoded cells, never on a joined row or SQL syntax.
+//! operate on decoded cells or, explicitly, one complete logical CSV record.
 //! Compile once for the scan, subsequent single-row edits and filtered export.
 
-mod decimal;
+pub(crate) mod decimal;
+mod literals;
 mod projection;
+
+use crate::cache::TableId;
+pub(crate) use literals::{grams, Hint};
 
 pub(crate) use projection::Projection;
 
@@ -15,6 +19,11 @@ use anyhow::{ensure, Context, Result};
 use regex::{Regex, RegexBuilder};
 use std::borrow::Cow;
 use std::sync::Arc;
+
+/// Stable sub-group unit shared by postings and exact evaluators.
+pub(crate) fn band(local: usize) -> u64 {
+    1u64 << (local / 1024)
+}
 
 /// Limit expression size even when most branches short-circuit.
 pub const MAX_CONDITIONS: usize = 32;
@@ -38,9 +47,21 @@ pub enum Operator {
     LessOrEqual,
     Greater,
     GreaterOrEqual,
+    /// Substring of the complete record including delimiters and quoting.
+    RecordContains,
+    /// Regex over the same logical payload, excluding the row terminator.
+    RecordRegex,
 }
 
-/// Column indices are zero-based. An empty list selects every cell. A test
+impl Operator {
+    /// Record predicates have no column selector.
+    pub fn is_record(self) -> bool {
+        matches!(self, Self::RecordContains | Self::RecordRegex)
+    }
+}
+
+/// Column indices are zero-based. Record operators require an empty list.
+/// For cell operators an empty list selects every cell. A test
 /// succeeds on any selected cell, except `NotEquals` which excludes a row if
 /// any selected cell equals the operand. Missing cells are never synthesized.
 #[derive(Clone, Debug, Default)]
@@ -55,13 +76,16 @@ pub struct Condition {
 /// conditions. Regex uses the Rust regex engine without recursive backtracking.
 #[derive(Clone)]
 pub struct CompiledFilter {
-    groups: Arc<[Vec<Predicate>]>,
+    pub(crate) groups: Arc<[Vec<Predicate>]>,
+    record: bool,
+    record_only: bool,
 }
 
-struct Predicate {
-    columns: Vec<usize>,
+pub(crate) struct Predicate {
+    pub(crate) hint: Hint,
+    pub(crate) columns: Vec<usize>,
     case_sensitive: bool,
-    operator: Operator,
+    pub(crate) operator: Operator,
     needle: String,
     regex: Option<Regex>,
     number: Option<Decimal<String>>,
@@ -96,7 +120,11 @@ impl CompiledFilter {
                 );
                 term.columns.sort_unstable();
                 term.columns.dedup();
-                let regex = if term.operator == Operator::Regex {
+                ensure!(
+                    !term.operator.is_record() || term.columns.is_empty(),
+                    "Условие по записи не принимает номера столбцов"
+                );
+                let regex = if matches!(term.operator, Operator::Regex | Operator::RecordRegex) {
                     regexes += 1;
                     ensure!(regexes <= MAX_REGEXES, "Допустимо до {MAX_REGEXES} Regex");
                     Some(
@@ -118,6 +146,14 @@ impl CompiledFilter {
             compiled.push(predicates);
         }
         Ok(Self {
+            record: compiled
+                .iter()
+                .flatten()
+                .any(|term| term.operator.is_record()),
+            record_only: compiled
+                .iter()
+                .flatten()
+                .all(|term| term.operator.is_record()),
             groups: compiled.into(),
         })
     }
@@ -132,19 +168,86 @@ impl CompiledFilter {
             case_sensitive,
         };
         Self {
+            record: false,
+            record_only: false,
             groups: Arc::new([vec![Predicate::new(term, None)]]),
         }
     }
 
-    /// Evaluate one decoded row after applying every edit to its original cells.
+    /// Evaluate detached cells. Detached records use canonical comma CSV.
+    /// Use `matches_record` when original quoting or dialect is significant.
     pub fn matches(&self, fields: &[String]) -> bool {
+        if self.record {
+            return crate::records::render(fields, b',')
+                .is_ok_and(|text| self.with_record(fields, &text));
+        }
         self.evaluate(fields.iter().map(String::as_str))
+    }
+
+    /// Whether a column projection alone is insufficient for this expression.
+    pub fn needs_record(&self) -> bool {
+        self.record
+    }
+
+    /// Evaluate a row using its native syntax, or export syntax after edits.
+    pub fn matches_record(
+        &self,
+        table: &impl RecordSource,
+        record: RecordRef<'_>,
+        fields: &[String],
+        edited: bool,
+    ) -> Result<bool> {
+        if !self.record {
+            return Ok(self.matches(fields));
+        }
+        if edited {
+            return self.matches_edited(table, fields);
+        }
+        let text = crate::records::record_text(table, record, fields)?;
+        Ok(self.with_record(fields, &text))
+    }
+
+    /// The delta replaces all syntax of the edited row during export.
+    pub fn matches_edited(&self, table: &impl RecordSource, fields: &[String]) -> Result<bool> {
+        if !self.record {
+            return Ok(self.matches(fields));
+        }
+        let delimiter = match table.cache_origin() {
+            Some((source, TableId::Csv)) => source.options.delimiter,
+            _ => b',',
+        };
+        Ok(self.with_record(fields, &crate::records::render(fields, delimiter)?))
+    }
+
+    fn with_record(&self, fields: &[String], text: &str) -> bool {
+        self.groups.iter().any(|group| {
+            group.iter().all(|term| {
+                if term.operator.is_record() {
+                    term.test_cell(text)
+                } else {
+                    term.matches(fields.iter().map(String::as_str))
+                }
+            })
+        })
     }
 
     fn evaluate<'a>(&self, cells: impl Iterator<Item = &'a str> + Clone) -> bool {
         self.groups
             .iter()
             .any(|group| group.iter().all(|term| term.matches(cells.clone())))
+    }
+
+    /// The row builder validated the native CSV before publication. A pure
+    /// record query can now borrow the payload without allocating any cells.
+    pub(crate) fn matches_packed(
+        &self,
+        table: &impl RecordSource,
+        record: RecordRef<'_>,
+    ) -> Result<bool> {
+        if self.record_only && matches!(table.cache_origin(), Some((_, TableId::Csv))) {
+            return self.matches_record(table, record, &[], false);
+        }
+        self.matches_record(table, record, &table.decode(record)?, false)
     }
 
     /// Plain UTF-8 can borrow cell slices. A single substring can also search
@@ -159,7 +262,7 @@ impl CompiledFilter {
         if source.options.encoding != Encoding::Utf8
             || memchr::memchr2(b'"', b'\r', record.bytes).is_some()
         {
-            return Ok(self.matches(&source.decode(record)?));
+            return self.matches_record(source, record, &source.decode(record)?, false);
         }
         let bytes = if record.offset == 0 {
             record.bytes.strip_prefix(UTF8_BOM).unwrap_or(record.bytes)
@@ -173,6 +276,17 @@ impl CompiledFilter {
             "Слишком много столбцов в записи"
         );
         let cells = text.split(char::from(delimiter));
+        if self.record {
+            return Ok(self.groups.iter().any(|group| {
+                group.iter().all(|term| {
+                    if term.operator.is_record() {
+                        term.test_cell(text)
+                    } else {
+                        term.matches(cells.clone())
+                    }
+                })
+            }));
+        }
         if self.groups.len() == 1 && self.groups[0].len() == 1 {
             let term = &self.groups[0][0];
             if term.operator == Operator::Contains
@@ -211,6 +325,7 @@ impl Predicate {
             term.value.to_lowercase()
         };
         Self {
+            hint: Hint::new(term.operator, &needle, term.case_sensitive),
             columns: term.columns,
             operator: term.operator,
             case_sensitive: term.case_sensitive,
@@ -240,7 +355,7 @@ impl Predicate {
         present && found != negative
     }
 
-    fn test_cell(&self, value: &str) -> bool {
+    pub(crate) fn test_cell(&self, value: &str) -> bool {
         if let Some(regex) = &self.regex {
             return regex.is_match(value);
         }
@@ -257,11 +372,13 @@ impl Predicate {
             Cow::Owned(value.to_lowercase())
         };
         match self.operator {
-            Operator::Contains => value.contains(self.needle.as_str()),
+            Operator::Contains | Operator::RecordContains => value.contains(self.needle.as_str()),
             Operator::Equals | Operator::NotEquals => value == self.needle,
             Operator::StartsWith => value.starts_with(self.needle.as_str()),
             Operator::EndsWith => value.ends_with(self.needle.as_str()),
-            Operator::Regex => unreachable!("regex compiled before evaluation"),
+            Operator::Regex | Operator::RecordRegex => {
+                unreachable!("regex compiled before evaluation")
+            }
             _ => self.ordered(value.as_ref().cmp(self.needle.as_str())),
         }
     }

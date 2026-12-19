@@ -3,6 +3,29 @@
 
 use std::cmp::Ordering;
 
+/// Append a prefix-free byte ordering for the same decimal representation
+/// that filters compare. A negative magnitude reverses both the biased
+/// exponent and the digit terminator. All spellings of zero tie.
+pub(crate) fn sort_number(text: &str, out: &mut Vec<u8>) -> bool {
+    let Some(value) = Decimal::parse(text) else {
+        return false;
+    };
+    out.push((value.sign + 1) as u8);
+    if value.sign != 0 {
+        let start = out.len();
+        let biased = (value.order as u64) ^ (1 << 63);
+        out.extend_from_slice(&biased.to_be_bytes());
+        out.extend(value.digits.bytes().filter(|&b| b != b'.'));
+        out.push(0);
+        if value.sign < 0 {
+            for byte in &mut out[start..] {
+                *byte = !*byte;
+            }
+        }
+    }
+    true
+}
+
 pub(super) struct Decimal<S> {
     sign: i8,
     order: i64,

@@ -2,6 +2,7 @@ mod cache;
 mod conditions;
 mod page;
 mod search;
+mod sort;
 mod table;
 
 use self::cache::{CachePanel, OpenSettings};
@@ -116,7 +117,9 @@ enum JobTask {
         query: CompiledFilter,
         state: Arc<Mutex<SearchState>>,
     },
+    Sort(Box<sort::SortTask>),
     Export {
+        sorted: Option<(Arc<exeditor::sort::Order>, SharedIndex)>,
         source: Arc<Table>,
         delta: DeltaSnapshot,
         query: Option<CompiledFilter>,
@@ -159,6 +162,7 @@ enum DiscardAction {
 
 pub struct ExeditorApp {
     cache: CachePanel,
+    sort: sort::SortPanel,
     source: Option<Arc<Source>>,
     sql: Option<Box<SqlSession>>,
     index: SharedIndex,
@@ -328,6 +332,7 @@ impl ExeditorApp {
         cc.egui_ctx.set_style(style);
         Self {
             cache: CachePanel::default(),
+            sort: sort::SortPanel::default(),
             source: None,
             sql: None,
             index: Arc::new(RwLock::new(SparseIndex::new(65_536))),
@@ -418,6 +423,7 @@ impl ExeditorApp {
     /// results are isolated in their old state until the worker exits.
     fn reset_view(&mut self) {
         self.cache.switch();
+        self.sort = sort::SortPanel::default();
         if let Some(job) = &self.background {
             job.control.cancel();
         }
@@ -525,7 +531,13 @@ impl ExeditorApp {
         let Some(source) = self.active_table() else {
             return;
         };
-        let hits = if self.filter {
+        if self.sort_stale() {
+            self.page = None;
+            return;
+        }
+        let sorted = self.sort.view().cloned();
+        let filtered = self.filter;
+        let hits = if filtered && sorted.is_none() {
             let Some(state) = &self.search_state else {
                 return;
             };
@@ -548,7 +560,11 @@ impl ExeditorApp {
             hits,
         };
         self.spawn_foreground(ctx, move |cancel| {
-            read_bitmap_page(request, &cancel).map(ForegroundResult::Page)
+            match sorted {
+                Some(view) => page::read_sorted(request, &view, filtered, &cancel),
+                None => read_bitmap_page(request, &cancel),
+            }
+            .map(ForegroundResult::Page)
         });
         if let Some(task) = &mut self.foreground {
             task.page = true;
@@ -579,6 +595,7 @@ impl ExeditorApp {
             JobTask::Index { .. } => ("Индексирование", None),
             JobTask::Search { state, .. } => ("Поиск", Some(state.clone())),
             JobTask::Export { .. } => ("Экспорт", None),
+            JobTask::Sort(_) => (sort::LABEL, None),
         };
         let worker_control = control.clone();
         let worker_progress = progress.clone();
@@ -619,7 +636,28 @@ impl ExeditorApp {
                         state,
                     ),
                 },
+                JobTask::Sort(task) => task.run(&worker_control, &worker_progress),
                 JobTask::Export {
+                    sorted: Some((order, index)),
+                    source,
+                    delta,
+                    query,
+                    destination,
+                    ..
+                } => jobs::run_sorted_export(
+                    jobs::SortedExport {
+                        table: source,
+                        index,
+                        order,
+                        delta,
+                        filter: query,
+                    },
+                    destination,
+                    worker_control.clone(),
+                    worker_progress.clone(),
+                ),
+                JobTask::Export {
+                    sorted: None,
                     source,
                     delta,
                     query,
@@ -780,7 +818,18 @@ impl ExeditorApp {
                         } else {
                             None
                         };
+                        if self
+                            .sort
+                            .view()
+                            .is_none_or(|view| !view.order().has_pages())
+                        {
+                            self.cache.request_rows();
+                        }
                         self.queue_job(JobTask::Export {
+                            sorted: self
+                                .sort
+                                .view()
+                                .map(|view| (view.order().clone(), self.index.clone())),
                             source,
                             delta: self.delta.snapshot(),
                             query,
@@ -797,6 +846,13 @@ impl ExeditorApp {
                 }
                 Err(error) => {
                     self.error = Some(format!("{error:#}"));
+                    if task.page && self.sort.view().is_some() {
+                        self.sort.clear();
+                        self.page = None;
+                        self.page_start = 0;
+                        self.jump = "1".into();
+                        self.pending_page = true;
+                    }
                     if self.search_state.is_some() && self.search_revision != self.delta.revision()
                     {
                         self.clear_search(ctx);
@@ -830,6 +886,7 @@ impl ExeditorApp {
                     "Поиск" => {
                         format!("Поиск завершён: {} совпадений", number(progress.matches))
                     }
+                    sort::LABEL => "Порядок строк обновлён.".into(),
                     _ => match self
                         .index
                         .read()
@@ -846,12 +903,25 @@ impl ExeditorApp {
                     },
                 };
             }
-            if job.handle.join().is_err() {
+            let joined = job.handle.join().is_ok();
+            if !joined {
                 self.error = Some("Ошибка фонового потока".into());
             }
+            if job.label == sort::LABEL && !self.closing {
+                self.finish_sort(
+                    joined && progress.error.is_none() && !job.control.is_cancelled(),
+                    ctx,
+                );
+            }
         }
+        self.sync_sort(ctx);
         self.start_pending_job(ctx);
-        if self.filter && self.foreground.is_none() && self.error.is_none() && !self.closing {
+        if self.sort.view().is_none()
+            && self.filter
+            && self.foreground.is_none()
+            && self.error.is_none()
+            && !self.closing
+        {
             let (wanted, done) = self
                 .search_state
                 .as_ref()
@@ -900,9 +970,24 @@ impl ExeditorApp {
         let Some(source) = self.active_table() else {
             return;
         };
-        self.spawn_foreground(ctx, move |_| {
+        let wide = column >= COLUMNS
+            || self.page.as_ref().is_some_and(|page| {
+                page.rows.iter().any(|entry| {
+                    entry.number == row
+                        && (entry.column_count > COLUMNS || entry.truncated.iter().any(|&v| v))
+                })
+            });
+        if wide {
+            self.cache.request_rows();
+        }
+        self.spawn_foreground(ctx, move |cancel| {
             source.validate()?;
-            let mut reader = source.cursor();
+            let mut reader = exeditor::cache::cursor(&source, wide, || {
+                if cancel.load(Ordering::Relaxed) {
+                    bail!("Загрузка отменена");
+                }
+                Ok(())
+            })?;
             let record = reader
                 .read_at(offset)?
                 .ok_or_else(|| anyhow::anyhow!("Строка больше не существует"))?;
@@ -949,6 +1034,9 @@ impl ExeditorApp {
     }
 
     fn available_rows(&self) -> u64 {
+        if let Some(view) = self.sort.view() {
+            return view.len();
+        }
         if self.filter {
             self.search_state
                 .as_ref()
@@ -1098,6 +1186,19 @@ impl ExeditorApp {
                         }
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             ui.menu_button("Экспорт", |ui| {
+                                if self.sort.view().is_some() {
+                                    if ui
+                                        .add_enabled(
+                                            self.foreground.is_none() && !self.sort_stale(),
+                                            egui::Button::new("Текущее представление по порядку…"),
+                                        )
+                                        .clicked()
+                                    {
+                                        self.begin_export(self.filter, ctx);
+                                        ui.close_menu();
+                                    }
+                                    ui.weak("Сортировка применяется ко всем вариантам экспорта.");
+                                }
                                 if ui
                                     .add_enabled(
                                         self.foreground.is_none(),
@@ -1182,6 +1283,7 @@ impl ExeditorApp {
                     .auto_shrink([false, false])
                     .show(ui, |ui| {
                         self.search_panel(ui, ctx);
+                        self.sort_panel(ui, ctx);
                         self.storage_panel(ui);
                     });
             });
@@ -1327,6 +1429,13 @@ impl ExeditorApp {
                 if let Some(job) = &mut self.background {
                     let progress = job.progress();
                     let fraction = self.source.as_ref().map_or(0.0, |source| {
+                        if job.label == sort::LABEL {
+                            let rows = self.index.read().unwrap_or_else(|e| e.into_inner()).rows();
+                            let steps = rows
+                                .saturating_mul(2)
+                                .saturating_sub(u64::from(self.document_header));
+                            return (progress.rows + progress.matches) as f32 / steps.max(1) as f32;
+                        }
                         if let Some(sql) = &self.sql {
                             let rows = sql.table().row_count().max(1);
                             return (progress.rows as f64 / rows as f64).min(1.0) as f32;
@@ -1344,11 +1453,20 @@ impl ExeditorApp {
                                 .desired_width(230.0)
                                 .show_percentage(),
                         );
-                        ui.label(format!(
-                            "{} · {} строк",
-                            bytes(progress.bytes),
-                            number(progress.rows)
-                        ));
+                        if job.label == sort::LABEL {
+                            ui.label(format!(
+                                "Прочитано {} · упорядочено {}",
+                                number(progress.rows),
+                                number(progress.matches),
+                            ));
+                            ui.spinner();
+                        } else {
+                            ui.label(format!(
+                                "{} · {} строк",
+                                bytes(progress.bytes),
+                                number(progress.rows)
+                            ));
+                        }
                         let paused = job.user_paused;
                         if ui
                             .button(if paused {
@@ -1396,7 +1514,11 @@ impl ExeditorApp {
         let mut navigate = false;
         ui.horizontal(|ui| {
             ui.label(
-                RichText::new(if self.filter {
+                RichText::new(if self.filter && self.sort.view().is_some() {
+                    "ВЫБОРКА · СОРТИРОВКА"
+                } else if self.sort.view().is_some() {
+                    "СОРТИРОВКА"
+                } else if self.filter {
                     "РЕЗУЛЬТАТЫ ПОИСКА"
                 } else {
                     "ТАБЛИЦА"
@@ -1435,6 +1557,7 @@ impl ExeditorApp {
                     )
                     .clicked()
                 {
+                    self.cache.request_rows();
                     self.column_start += COLUMNS;
                     navigate = true;
                 }
@@ -1749,8 +1872,22 @@ impl ExeditorApp {
             let delta = self.delta.snapshot_row(edit.row);
             let filter = self.active_filter();
             self.spawn_foreground(ctx, move |_| {
-                let (edit, fields) = validate_edit(source, delta, edit)?;
-                let matched = filter.map(|plan| plan.matches(&fields));
+                // Removing the final edit restores the exact original spelling,
+                // including optional CSV quotes that an encoder would omit.
+                let restored = edit.value == edit.original
+                    && delta.keys().all(|&key| key == (edit.row, edit.column));
+                let (edit, fields) = validate_edit(source.clone(), delta, edit)?;
+                let matched = match filter {
+                    Some(plan) if restored && plan.needs_record() => {
+                        let mut reader = source.cursor();
+                        let record = reader
+                            .read_at(edit.offset)?
+                            .ok_or_else(|| anyhow::anyhow!("Строка больше не существует"))?;
+                        Some(plan.matches_record(source.as_ref(), record, &fields, false)?)
+                    }
+                    Some(plan) => Some(plan.matches_edited(source.as_ref(), &fields)?),
+                    None => None,
+                };
                 Ok(ForegroundResult::ValidatedEdit(edit, matched))
             });
         }
@@ -1841,7 +1978,7 @@ impl ExeditorApp {
             ctx.memory_mut(|m| m.request_focus(egui::Id::new("search_field")));
         }
         if save && self.source.is_some() {
-            self.begin_export(false, ctx);
+            self.begin_export(self.sort.view().is_some() && self.filter, ctx);
         }
         if !ctx.wants_keyboard_input() {
             if undo {
@@ -1935,6 +2072,7 @@ impl eframe::App for ExeditorApp {
         if self.background.is_some()
             || self.foreground.is_some()
             || self.cache.active()
+            || self.sort_stale()
             || self.closing
         {
             ctx.request_repaint_after(Duration::from_millis(100));
@@ -2524,5 +2662,71 @@ mod tests {
         assert!(!Arc::ptr_eq(current, &stale));
         assert_eq!(current.lock().unwrap().bitmap.select(0), Some(1));
         assert_eq!(app.page.as_ref().unwrap().rows[0].cells, ["2", "new"]);
+    }
+
+    #[test]
+    fn undo_redo_and_manual_restore_recover_original_optional_quotes() {
+        use exeditor::filter::Operator;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("quotes.csv");
+        std::fs::write(&path, b"\"foo\",x\nbar,x").unwrap();
+        let ctx = egui::Context::default();
+        let mut app = ExeditorApp::new(&eframe::CreationContext::_new_kittest(ctx.clone()), None);
+        app.header = false;
+        app.mode = IoMode::Fast;
+        app.request_open(Some(path), &ctx);
+        poll_until_idle(&mut app, &ctx);
+        app.applied_expression = Some(
+            CompiledFilter::compile(vec![vec![Condition {
+                operator: Operator::RecordContains,
+                value: "\"foo\",x".into(),
+                case_sensitive: true,
+                ..Default::default()
+            }]])
+            .unwrap(),
+        );
+        app.start_search(&ctx);
+        poll_until_idle(&mut app, &ctx);
+        let state = app.search_state.as_ref().unwrap().clone();
+        assert_eq!(state.lock().unwrap().bitmap.get(0), Some(true));
+        let save = |app: &mut ExeditorApp, value: &str| {
+            app.editor = Some(EditValue {
+                row: 0,
+                offset: 0,
+                column: 0,
+                original: "foo".into(),
+                value: value.into(),
+            });
+            let modifiers = egui::Modifiers {
+                command: true,
+                ..Default::default()
+            };
+            let input = egui::RawInput {
+                modifiers,
+                events: vec![egui::Event::Key {
+                    key: egui::Key::Enter,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers,
+                }],
+                ..Default::default()
+            };
+            let _ = ctx.run(input, |ctx| app.dialogs(ctx));
+            poll_until_idle(app, &ctx);
+            assert!(app.error.is_none(), "{:?}", app.error);
+            assert!(app.editor.is_none());
+        };
+        save(&mut app, "changed");
+        assert_eq!(state.lock().unwrap().bitmap.get(0), Some(false));
+        app.change_history(false, &ctx);
+        poll_until_idle(&mut app, &ctx);
+        assert_eq!(state.lock().unwrap().bitmap.get(0), Some(true));
+        app.change_history(true, &ctx);
+        poll_until_idle(&mut app, &ctx);
+        assert_eq!(state.lock().unwrap().bitmap.get(0), Some(false));
+        save(&mut app, "foo");
+        assert!(app.delta.is_empty());
+        assert_eq!(state.lock().unwrap().bitmap.get(0), Some(true));
     }
 }

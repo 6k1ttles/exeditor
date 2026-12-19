@@ -101,7 +101,7 @@ impl Paths {
             .into_iter()
     }
 
-    /// Only small metadata and masks cross tiers. Keep the old destination
+    /// Only selected metadata, masks and row orders cross tiers. Keep the old destination
     /// charged until the atomic rename, even when replacing a stale mirror.
     pub fn mirror(&self, name: &str, mut checkpoint: impl FnMut() -> Result<()>) -> Result<()> {
         let (Some(hot), Some(quota)) = (&self.hot, &self.quota) else {
@@ -110,7 +110,9 @@ impl Paths {
         let relative = Path::new(name);
         let leaf = relative.file_name().and_then(|s| s.to_str()).unwrap_or("");
         ensure!(
-            matches!(leaf, "manifest" | "groups.dir" | "rows.nav") || leaf.ends_with(".mask"),
+            matches!(leaf, "manifest" | "groups.dir" | "rows.nav" | "search.idx")
+                || leaf.ends_with(".mask")
+                || (name.starts_with("sort/") && leaf.ends_with(".order")),
             "Объект не предназначен для SSD"
         );
         checkpoint()?;

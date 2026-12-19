@@ -55,7 +55,9 @@ impl ExeditorApp {
                 Err(error) => self.error = Some(format!("{error:#}")),
             }
         }
-        let hint = if self.document_header {
+        let hint = if self.document_header && self.sort.view().is_some() {
+            "Поиск включает заголовок CSV. В отсортированной сетке он закреплён отдельно."
+        } else if self.document_header {
             "Пустой список столбцов — все ячейки. Поиск включает заголовок CSV."
         } else {
             "Пустой список столбцов — все ячейки активной таблицы."
@@ -107,6 +109,7 @@ impl ExeditorApp {
         let path = match origin {
             SearchOrigin::Source => "исходник",
             SearchOrigin::Columns => "колонки",
+            SearchOrigin::Rows => "записи HDD",
             SearchOrigin::Mask => "маска HDD",
             SearchOrigin::HotMask => "маска SSD",
         };
@@ -153,6 +156,8 @@ impl ExeditorApp {
         let (Some(source), Some(query)) = (self.active_table(), self.active_filter()) else {
             return;
         };
+        self.sort.epoch = self.sort.epoch.wrapping_add(1);
+        self.cache.observe(&query);
         let state = Arc::new(Mutex::new(SearchState::default()));
         self.search_state = Some(state.clone());
         self.search.dirty = false;
@@ -224,7 +229,9 @@ impl ExeditorApp {
                 .read_at(offset)?
                 .context("Строка больше не существует")?;
             let fields = source.fields_with_edits(row, record, &delta)?;
-            Ok(ForegroundResult::Rechecked(row, filter.matches(&fields)))
+            let matched =
+                filter.matches_record(source.as_ref(), record, &fields, !delta.is_empty())?;
+            Ok(ForegroundResult::Rechecked(row, matched))
         });
     }
 

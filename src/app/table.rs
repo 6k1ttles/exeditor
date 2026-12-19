@@ -87,6 +87,20 @@ impl RecordSource for Table {
         }
     }
 
+    fn nulls(&self, record: RecordRef<'_>) -> Result<Vec<bool>> {
+        match self {
+            Self::Csv(source) => source.nulls(record),
+            Self::Sql(table) => table.nulls(record),
+        }
+    }
+
+    fn declared_columns(&self) -> Option<&[String]> {
+        match self {
+            Self::Csv(_) => None,
+            Self::Sql(table) => Some(table.columns()),
+        }
+    }
+
     fn validate_fields(&self, fields: &[String]) -> Result<()> {
         match self {
             Self::Csv(source) => source.validate_fields(fields),

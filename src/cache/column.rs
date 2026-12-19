@@ -35,7 +35,7 @@ impl Column {
         Ok(())
     }
 
-    fn values(&self) -> impl Iterator<Item = &str> {
+    pub(super) fn values(&self) -> impl Iterator<Item = &str> {
         let mut start = 0;
         self.ends.iter().map(move |&end| {
             let value = &self.data[start..end as usize];
@@ -214,15 +214,71 @@ pub(super) fn evaluate(
                 }
                 let end = u32::from_le_bytes(end) as usize;
                 ensure!(start <= end && end <= len, "Смещение строки");
-                let value = std::str::from_utf8(&bytes[start..end])?;
-                let bits = plan.evaluate(selected, value);
-                plan.record(id(i), selected, bits);
+                if plan.possible(id(i)) {
+                    let value = std::str::from_utf8(&bytes[start..end])?;
+                    let bits = plan.evaluate(selected, value);
+                    plan.record(id(i), selected, bits);
+                }
                 start = end;
             }
         }
         _ => anyhow::bail!("Неизвестный кодек столбца"),
     }
     input.done()
+}
+
+/// Expand only the codes of low-cardinality encodings. Values still borrow
+/// the verified group block. Missing cells retain their original row slots.
+pub(super) fn symbols(block: &[u8], rows: usize) -> Result<Vec<Option<&str>>> {
+    let mut input = Input(block);
+    let count = input.word()? as usize;
+    ensure!(
+        (1..=rows).contains(&count) && rows <= ROWS,
+        "Размер столбца"
+    );
+    let ids = if count < rows {
+        Some(input.take(2 * count)?.as_chunks::<2>().0)
+    } else {
+        None
+    };
+    let mut values = vec![None; rows];
+    let mut pos = 0;
+    let mut add = |value, repeat: usize| -> Result<()> {
+        ensure!(repeat != 0 && repeat <= count - pos, "Длина серии");
+        for i in pos..pos + repeat {
+            let id = ids.map_or(i, |map| u16::from_le_bytes(map[i]) as usize);
+            ensure!(id < rows && values[id].is_none(), "Код строки");
+            values[id] = Some(value);
+        }
+        pos += repeat;
+        Ok(())
+    };
+    match input.take(1)?[0] {
+        CONSTANT => add(input.string()?, count)?,
+        RUNS => {
+            while !input.0.is_empty() {
+                let n = input.word()? as usize;
+                add(input.string()?, n)?;
+            }
+        }
+        DICTIONARY => {
+            let len = input.word()? as usize;
+            ensure!((1..=MAX_KEYS).contains(&len), "Размер словаря");
+            let mut keys = Vec::with_capacity(len);
+            for _ in 0..len {
+                keys.push(input.string()?);
+            }
+            for bytes in input.take(2 * count)?.as_chunks::<2>().0 {
+                let code = u16::from_le_bytes(*bytes) as usize;
+                ensure!(code < keys.len(), "Код словаря");
+                add(keys[code], 1)?;
+            }
+        }
+        _ => anyhow::bail!("Нужна внешняя сортировка"),
+    }
+    input.done()?;
+    ensure!(pos == count, "Неполный словарь");
+    Ok(values)
 }
 
 #[cfg(test)]

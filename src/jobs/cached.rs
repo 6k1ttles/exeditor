@@ -3,7 +3,7 @@
 
 use super::{check_control, JobControl, SearchState};
 use crate::budget::MIB;
-use crate::cache::{Draft, Group, Layout, Mask, Pack, TableId};
+use crate::cache::{Draft, Group, Layout, Mask, Pack, Rows, SearchIndex, TableId};
 use crate::delta::DeltaSnapshot;
 use crate::filter::CompiledFilter;
 use crate::index::{NavigationStatus, SparseIndex};
@@ -17,6 +17,8 @@ pub enum SearchOrigin {
     #[default]
     Source,
     Columns,
+    /// Exact verification against the native payloads of rows.pack.
+    Rows,
     Mask,
     HotMask,
 }
@@ -92,7 +94,8 @@ impl<S: RecordSource> QueryRun<'_, S> {
             self.table.end_offset()
         };
         source.validate_generation()?;
-        let Ok(_cursor_memory) = source.policy().budget.reserve(64 * MIB) else {
+        let scratch = if self.filter.needs_record() { 128 } else { 64 };
+        let Ok(_cursor_memory) = source.policy().budget.reserve(scratch * MIB) else {
             return Ok(false);
         };
         let mut reader = self.table.cursor();
@@ -110,12 +113,33 @@ impl<S: RecordSource> QueryRun<'_, S> {
                 Ok(())
             })?;
             mask.promote(&layout, self.filter, self.control);
-        } else if let Ok(mut pack) = Pack::open(&layout, rows, self.table.end_offset(), |n| {
-            self.control.checkpoint(n)
-        }) {
-            self.state.lock().unwrap_or_else(|e| e.into_inner()).origin = SearchOrigin::Columns;
+        } else {
+            let end = self.table.end_offset();
+            let tick = |n| self.control.checkpoint(n);
+            let columns = if self.filter.needs_record() {
+                None
+            } else {
+                Pack::open(&layout, rows, end, tick).ok()
+            };
+            let packed = if columns.is_none() {
+                Rows::open(&layout, self.table.as_ref(), Some(rows), tick).ok()
+            } else {
+                None
+            };
+            let mut index = SearchIndex::open(&layout, self.filter, rows, end, self.control)?;
+            let origin = if columns.is_some() {
+                SearchOrigin::Columns
+            } else if packed.is_some() {
+                SearchOrigin::Rows
+            } else if index.can_skip_source_groups(self.filter, self.control)? {
+                SearchOrigin::Source
+            } else {
+                check_control(self.control)?;
+                return Ok(false);
+            };
+            self.state.lock().unwrap_or_else(|e| e.into_inner()).origin = origin;
             let mut draft = self.draft();
-            pack.scan(self.filter, self.control, |group, cached| {
+            let mut emit = |group: Group, cached: Option<Vec<u8>>| {
                 let mut flags = match cached {
                     Some(flags) => flags,
                     None => self.original_group(&mut reader, group)?,
@@ -126,11 +150,46 @@ impl<S: RecordSource> QueryRun<'_, S> {
                 self.append(&mut reader, group.first, &mut flags, group.bytes)?;
                 first = group.first + group.count as u64;
                 Ok(())
-            })?;
+            };
+            if let Some(mut pack) = columns {
+                pack.scan(self.filter, self.control, &mut index, emit)?;
+            } else {
+                let mut packed = packed;
+                let mut i = 0;
+                loop {
+                    let group = match &packed {
+                        Some(pack) => pack.group(i),
+                        None => index.group(i),
+                    };
+                    let Some(group) = group else { break };
+                    let candidates = index.candidates(self.filter, group, self.control)?;
+                    let cached = if candidates == 0 {
+                        Some(vec![0; group.count])
+                    } else if let Some(block) =
+                        packed.as_mut().and_then(|pack| pack.read(i, tick).ok())
+                    {
+                        let mut flags = vec![0; group.count];
+                        for (local, flag) in flags.iter_mut().enumerate() {
+                            if local.is_multiple_of(1024) {
+                                tick(0)?;
+                            }
+                            if candidates & crate::filter::band(local) != 0 {
+                                *flag = u8::from(
+                                    self.filter
+                                        .matches_packed(self.table.as_ref(), block.record(local))?,
+                                );
+                            }
+                        }
+                        Some(flags)
+                    } else {
+                        check_control(self.control)?;
+                        None
+                    };
+                    emit(group, cached)?;
+                    i += 1;
+                }
+            }
             self.save(draft)?;
-        } else {
-            check_control(self.control)?;
-            return Ok(false);
         }
         ensure!(first == rows, "Неполный результат кеша");
         check_control(self.control)?;
@@ -147,7 +206,13 @@ impl<S: RecordSource> QueryRun<'_, S> {
             let record = reader
                 .read_at(offset)?
                 .context("Неполная группа источника")?;
-            flags.push(u8::from(self.filter.matches(&self.table.decode(record)?)));
+            let fields = self.table.decode(record)?;
+            flags.push(u8::from(self.filter.matches_record(
+                self.table.as_ref(),
+                record,
+                &fields,
+                false,
+            )?));
             offset = record.next_offset;
             bytes += record.bytes.len();
             if bytes >= super::IO_BATCH {
@@ -186,7 +251,8 @@ impl<S: RecordSource> QueryRun<'_, S> {
                 offset: record.next_offset,
             };
             let fields = self.table.fields_with_edits(row, record, self.delta)?;
-            flags[(row - first) as usize] = u8::from(self.filter.matches(&fields));
+            flags[(row - first) as usize] =
+                u8::from(self.filter.matches_edited(self.table.as_ref(), &fields)?);
         }
         let remaining = self
             .state

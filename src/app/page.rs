@@ -37,6 +37,52 @@ pub(super) fn locate(
     Ok(offset)
 }
 
+/// Sorted navigation keeps original RowIds and locators for the editor.
+/// The view chooses HDD pages or a batch grouped by physical position.
+pub(super) fn read_sorted(
+    request: PageRequest<Table, u64>,
+    view: &exeditor::sort::View,
+    filtered: bool,
+    cancelled: &AtomicBool,
+) -> Result<Page> {
+    let mut rows = Vec::with_capacity(PAGE_ROWS);
+    let start = request.start.min(view.len());
+    let end = (start + PAGE_ROWS as u64).min(view.len());
+    view.visit(
+        &request.source,
+        &request.index,
+        start..end,
+        |_| {
+            ensure!(!cancelled.load(Ordering::Relaxed), "Загрузка отменена");
+            Ok(())
+        },
+        |row, record| {
+            let fields = request.source.decode(record)?;
+            let (cells, truncated) = fields
+                .iter()
+                .skip(request.column)
+                .take(COLUMNS)
+                .map(|s| preview(s))
+                .unzip();
+            rows.push(PageRow {
+                number: row,
+                offset: record.offset,
+                cells,
+                truncated,
+                column_count: fields.len(),
+            });
+            Ok(())
+        },
+    )?;
+    Ok(Page {
+        start: request.start,
+        column: request.column,
+        filtered,
+        rows,
+        eof: end == view.len(),
+    })
+}
+
 /// Load a page with known positions, including the first unfiltered preview.
 pub(super) fn read_page<S: RecordSource>(
     request: PageRequest<S>,
@@ -59,7 +105,12 @@ fn read_rows<S: RecordSource, H>(
     target: impl Fn(&H) -> (u64, Option<u64>),
 ) -> Result<Page> {
     request.source.validate()?;
-    let mut reader = request.source.cursor();
+    let mut reader = exeditor::cache::cursor(&request.source, request.column != 0, || {
+        if cancelled.load(Ordering::Relaxed) {
+            bail!("Загрузка отменена");
+        }
+        Ok(())
+    })?;
     let mut rows = Vec::with_capacity(PAGE_ROWS);
     let filtered = request.hits.is_some();
     let mut eof = false;

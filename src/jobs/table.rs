@@ -35,7 +35,7 @@ fn walk<S: RecordSource>(
         .cache_origin()
         .map(|(file, _)| file.policy().budget.reserve(128 * MIB))
         .transpose()?;
-    let mut reader = source.cursor();
+    let mut reader = crate::cache::cursor(source, true, || check_control(control))?;
     reader.set_sequential(true);
     let mut offset = 0;
     let mut pending = 0usize;
@@ -48,7 +48,10 @@ fn walk<S: RecordSource>(
         let mut fields = source
             .decode(record)
             .with_context(|| format!("Строка {}", row + 1))?;
-        let original = matcher.is_none_or(|m| m.matches(&fields));
+        let original = match matcher {
+            Some(m) => m.matches_record(source.as_ref(), record, &fields, false)?,
+            None => true,
+        };
         if let Some(mask) = &mut draft {
             mask.push(
                 source.group_weight(record),
@@ -57,7 +60,10 @@ fn walk<S: RecordSource>(
             );
         }
         let keep = if crate::records::apply_edits(&mut fields, row, delta)? {
-            matcher.is_none_or(|m| m.matches(&fields))
+            match matcher {
+                Some(m) => m.matches_edited(source.as_ref(), &fields)?,
+                None => true,
+            }
         } else {
             original
         };

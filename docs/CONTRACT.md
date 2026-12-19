@@ -1,6 +1,6 @@
 # Internal API contract
 
-Fallible operations return `anyhow::Result`. Rows and byte offsets use `u64`, columns use `usize`. CSV row 0 includes the header when present. SQL row 0 is the first tuple. SQL column headings are separate metadata. One worker runs indexing, search or export. A separate worker opens the source and reads pages. A low-priority column builder yields to both. The GUI never accesses mapped bytes.
+Fallible operations return `anyhow::Result`. Rows and byte offsets use `u64`, columns use `usize`. CSV row 0 includes the header when present. SQL row 0 is the first tuple. SQL column headings are separate metadata. One worker runs indexing, search, sorting or export. A separate worker opens the source and reads pages. A low-priority cache builder yields to both. The GUI never accesses mapped bytes.
 
 ## records.rs
 
@@ -8,15 +8,23 @@ A `RecordSource` represents one table with its own index and `DeltaBuffer`. Its 
 
 `Record<B = Vec<u8>>` carries `offset`, `next_offset` and the encoded payload `bytes`. `RecordRef<'_>` borrows the payload until the cursor advances. `RowPosition { row, offset }` pairs a stable original ordinal with a locator. Filtering and sorting preserve this identity within the table. `decode` reads original cells, `fields_with_edits` applies a snapshot by ordinal, and `validate_fields` checks a complete proposed edit.
 
+`RecordSource::declared_columns()` exposes SQL declaration headings. `nulls(record)` preserves the distinction between an omitted or NULL SQL field and the text `'NULL'`. CSV adapters use the default empty null mask.
+
 `RecordCursor::set_sequential(bool)` is an optional read-ahead hint. `RecordSource::cache_origin()` defaults to `None` for transient adapters. A persistent implementation returns its immutable `Source` and `TableId`. `group_weight(record)` must be identical for mask capture and column construction.
 
 ## budget.rs and cache.rs
 
 `Source::open_with_policy(path, options, DiskPolicy)` captures the roots, quotas and shared `Budget` for one handle. `Source::open` uses a fresh default policy. Clone one policy for concurrent documents in one engine. `Budget::reserve(bytes)` returns an RAII reservation or fails before allocation. `used()` reports admitted bytes. The base allowance is 768 MiB. Indexing and construction can use another 640 MiB. The ledger covers conservative working-set estimates, excluding OS file cache and unrelated GUI allocations.
 
-`DiskPolicy.hdd` defaults to the source directory. The primary namespace is `.exeditor/<navigation key>`. `ssd` optionally names an existing folder. `file_quota` and `total_quota` default to 768 MiB and 8 GiB respectively, in bytes. Hot copies use a locked `.exeditor-hot-v1` namespace, grouped by source path across dialects and SQL tables. Admission includes existing files, partial writes and the complete new temporary object. Quota changes govern new writes. No source or column pack is mirrored.
+`DiskPolicy.hdd` defaults to the source directory. The primary namespace is `.exeditor/<navigation key>`. `ssd` optionally names an existing folder. `file_quota` and `total_quota` default to 768 MiB and 8 GiB respectively, in bytes. Hot copies use a locked `.exeditor-hot-v1` namespace, grouped by source path across dialects and SQL tables. Admission includes existing files, partial writes and the complete new temporary object. Quota changes govern new writes. Navigation, manifests, group directories, query masks, compact `search.idx` summaries and `sort/*.order` files are eligible for SSD admission. Row and column packs, inverted postings, temporary runs and `sort/*.pages` stay in the primary namespace.
 
 Call `cache::build(Arc<S>, rows, &IoScheduler, &JobControl, &BuildProgress)` after navigation is complete, using the original row count. CSV uses `SparseIndex::open` and `run_index`. SQL uses `SqlDump::scan` and a table handle. The generation requires a native version or a verified full-file digest. Its table identity includes the SQL declaration ordinal. The manifest commits an immutable `groups.dir` and HDD-only `columns.pack`. Groups contain up to 65,536 records and target 8 MiB of logical payload. One large record may occupy a group. Directory size is limited to 48 MiB.
+
+`cache::build` also creates `search.idx` or upgrades a previous column generation. `BuildOutcome.summary_ready` reports primary summary availability for that call. Each group has a dictionary or a 2 KiB trigram Bloom filter per column and for the logical record. Saturated filters impose no restriction. Search summaries and postings include the Unicode lowercase version.
+
+`cache::prepare(Arc<S>, rows, Accelerator, &IoScheduler, &JobControl, &BuildProgress)` builds or reuses one optional HDD object after navigation. `Accelerator::Rows` stores source records in `rows.pack`. `Accelerator::Column(i)` and `Accelerator::Record` select inverted trigrams for a zero-based column or the full record. `cache::targets(&CompiledFilter)` reports a row pack if needed and up to four useful posting scopes. The desktop requests postings on the second eligible query in the current table session. Other predicates still undergo exact evaluation.
+
+`cache::cursor(&Arc<S>, prefer_pack, checkpoint)` returns a fallible `RecordCursor` with original locators. The callback checks cancellation during group reads. Missing or corrupt groups and unsuccessful optional reservations fall back to the original cursor. Writers publish only complete objects after source validation.
 
 Use `IoScheduler::foreground()` and `job()` claims for interactive operations. The writer checks for active claims and post-scroll cooldown between chunks. The controller also pauses regular jobs for foreground reads. `BuildOutcome` distinguishes reuse and successful hot metadata publication. Cache errors leave the original table usable.
 
@@ -50,9 +58,23 @@ Budget covers text and conservatively estimated map/command overhead. Hard rejec
 
 `CompiledFilter::compile(Vec<Vec<Condition>>) -> Result<CompiledFilter>` takes OR groups of AND conditions. `Condition { columns: Vec<usize>, operator: Operator, value: String, case_sensitive: bool }` uses zero-based columns. Empty selection covers all cells. Any selected cell may match. `NotEquals` requires a present cell and excludes any equal cell. A missing column never supplies an empty string. `matches(&[String])` consumes the decoded values after edits.
 
-`Operator` supports Contains, Regex, Equals, NotEquals, StartsWith, EndsWith, Less, LessOrEqual, Greater and GreaterOrEqual. Equality is textual. Numeric ordering compares signed decimal values exactly, with optional decimal point and signed 32-bit exponent. Nonnumeric cells fail numeric thresholds. Other ordering uses lexical comparison. Insensitive text uses Unicode lowercase. Regex uses Unicode case folding in the Rust regex engine. The plan admits 32 conditions, 8192 UTF-8 bytes per operand and 8 regexes. Each regex has a nesting limit of 64, program size limit of 1 MiB and DFA cache limit of 256 KiB. Unsupported patterns fail compilation.
+`Operator::RecordContains` and `Operator::RecordRegex` require an empty column selection. `Operator::is_record()` and `CompiledFilter::needs_record()` identify this scope. `matches_record(table, record, fields, edited)` retains original CSV delimiters, quotes and embedded newlines, excluding the initial UTF-8 BOM and final line terminator. `matches_edited(table, fields)` uses the CSV export dialect. SQL uses comma CSV in declaration order. Detached `matches` uses canonical comma CSV for record predicates. Undo of the last edit restores original CSV spelling.
+
+Cell operators are Contains, Regex, Equals, NotEquals, StartsWith, EndsWith, Less, LessOrEqual, Greater and GreaterOrEqual. Equality is textual. Numeric ordering compares signed decimal values exactly, with optional decimal point and signed 32-bit exponent. Nonnumeric cells fail numeric thresholds. Other ordering uses lexical comparison. Insensitive text uses Unicode lowercase. Regex uses Unicode case folding in the Rust regex engine. The plan admits 32 conditions, 8192 UTF-8 bytes per operand and 8 regexes. Each regex has a nesting limit of 64, program size limit of 1 MiB and DFA cache limit of 256 KiB. Unsupported patterns fail compilation.
 
 `MatchBitmap` stores a contiguous prefix of original ordinals. `extend(flags)` appends nonzero matches, `get(row)` returns optional membership, `set(row, matched)` patches a published bit, `select(rank)` returns its zero-based original row. `rows()`, `count()` and `memory_bytes()` report coverage, matches and allocated storage. The 64 MiB structure budget covers 528,482,304 rows. A batch that would exceed this bound fails before advancing the prefix.
+
+## sort.rs
+
+`Order::prepare(&Arc<S>, &RwLock<SparseIndex>, SortSpec, pages, &JobControl, &Mutex<JobProgress>)` returns a shared immutable order after navigation completes. Use the same table and index throughout. The sort worker reports input rows in `rows` and emitted ordinals in `matches`. `SortOrigin` distinguishes dictionary enumeration, external merge and saved order reuse.
+
+`SortSpec { keys, header }` takes one to eight distinct zero-based `SortKey` columns. Each key sets `direction` (Asc or Desc), `comparison` (Text or Number), `ignore_case` and `empty` (First or Last). Empty strings, absent cells and SQL NULL form one class independent of direction. Ascending numeric keys compare exact decimals before non-numeric text. Text uses UTF-8 lexical order with optional Unicode lowercase. Original RowId ascending breaks every remaining tie. CSV header mode omits physical row zero from the permutation. SQL always uses separate headings.
+
+One cached constant, RLE or dictionary projection may use up to 96 normalized posting lists. Other keys use bounded runs with 2 to 24 merge inputs. Keys are limited to 32 MiB and optional native frames to 12 MiB. The primary order has a sealed directory of digests for 65,536-ordinal blocks. The reader retries a damaged SSD block on HDD. The optional checked page cache holds original payloads in sorted order and falls back to batched source reads. Requesting pages for a previously unmaterialized order can require another sort pass.
+
+`View::project(order, table, index, delta, filter, control)` takes an optional completed `Mutex<SearchState>` from the same revision. It projects exact membership onto base ranks. `MatchBitmap::rank(end)` counts set bits strictly before a position. `View::revise(table, index, row, delta, matched, control)` returns a new view after one row change. Pass that row's current delta and the current exact decision when filtered. The old view stays immutable. For a different predicate or multiple revisions call `project` again on the existing order.
+
+`View::visit(table, index, range, checkpoint, visit)` streams a half-open range of visible positions. The callback receives the original RowId and native record. Apply the same delta snapshot for display. On error discard the affected page. File generation, order keys, row bounds, block digests and page coordinates are checked before use.
 
 ## jobs.rs
 
@@ -72,9 +94,13 @@ With `max_hits = 0`, `SearchState::revise(row, matched)` patches a published row
 
 `run_filtered_export` and `run_filtered_sql_export` use the corresponding export signatures with `Option<CompiledFilter>`. They evaluate the full current snapshot independently of bitmap progress or preview limits.
 
-`SearchOrigin` reports `HotMask`, `Mask`, `Columns` or `Source`. Persistent searches try a validated query mask, then projected columns, then the original source. Invalid selected blocks fall back to their original groups. Masks use the versioned table and predicate key and capture source decisions before edits. Capture is optional and bounded to 80 MiB. Replay replaces each touched row with its whole edited predicate result before applying later live decisions. `SparseIndex::new` retains transient CSV behavior.
+`SearchOrigin` reports `HotMask`, `Mask`, `Columns`, `Rows` or `Source`. Persistent searches try a validated query mask first. Cell plans prefer projected columns. Record plans use packed rows when available. Dictionaries, Bloom filters and inverted lists supply necessary conditions only. Exact predicates evaluate remaining rows before a mask is captured. `NotEquals` operates on exact cell results only. Invalid selected blocks fall back to their original groups. Masks use the versioned table and predicate key and capture source decisions before edits. Capture is optional and bounded to 80 MiB. Replay replaces each touched row with its whole edited predicate result before applying later live decisions. `SparseIndex::new` retains transient CSV behavior.
+
+`run_sorted_export(SortedExport { table, index, order, delta, filter }, destination, control, progress)` merges the snapshot into the same base order and evaluates the optional applied predicate independently of search progress. It preserves untouched CSV payloads, keeps a file BOM at byte zero, and separates an unterminated original last record if another selected row follows it. A CSV header or SQL declaration is emitted once. Publication uses the existing no-clobber export path.
 
 ## GUI
+`src/app/sort.rs` tracks filter generations and delta revisions. The grid applies only a current view. An active sorted filter waits for complete search results. The header stays separate from sorted data. Reset restores original ordering without changing the filter or edits. The sort worker uses the normal job claim and pauses for foreground pages.
+
 Page loading and whole-row edit validation are generic over `RecordSource`. A table switch discards the old page, filter and search results. The active table owns the displayed edit buffer. The unsaved changes prompt covers the entire dump.
 
 `src/app.rs` owns the current source, page, jobs and edits. The foreground worker decodes up to 128 visible rows per page, seeking via sparse CSV anchors or SQL ordinals. The grid selects ordinals from the bitmap without retaining offsets for all matches. Applying a valid draft replaces the result generation. Invalid patterns preserve the last applied predicate. Edits, undo and redo update membership by original row, including when the filtered view is hidden. The GUI displays 12 columns at a time with 180-character cell previews. Page offsets use `u64`. The editor limits the cell to 1 MiB and validates the whole record before committing a change.

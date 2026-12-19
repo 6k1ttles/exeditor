@@ -7,9 +7,11 @@ use eframe::egui::{self, RichText};
 use exeditor::csv::MAX_FIELDS;
 use exeditor::filter::{Condition, Operator, MAX_CONDITIONS, MAX_VALUE_BYTES};
 
-const OPERATORS: [(Operator, &str); 10] = [
+const OPERATORS: [(Operator, &str); 12] = [
     (Operator::Contains, "Содержит"),
     (Operator::Regex, "Regex"),
+    (Operator::RecordContains, "Запись содержит"),
+    (Operator::RecordRegex, "Запись Regex"),
     (Operator::Equals, "Равно"),
     (Operator::NotEquals, "Не равно"),
     (Operator::StartsWith, "Начинается с"),
@@ -36,7 +38,7 @@ impl Clause {
             "Допустимо до {MAX_VALUE_BYTES} байт"
         );
         let mut columns = Vec::new();
-        if !self.columns.trim().is_empty() {
+        if !self.operator.is_record() && !self.columns.trim().is_empty() {
             for part in self.columns.split(',') {
                 let col = part
                     .trim()
@@ -75,6 +77,12 @@ impl Clause {
     }
 
     fn column_field(&mut self, ui: &mut egui::Ui, width: f32) -> bool {
+        if self.operator.is_record() {
+            ui.label("Вся запись").on_hover_text(
+                "Учитываются кавычки, разделители и переносы внутри полей. Для SQL используется CSV таблицы.",
+            );
+            return false;
+        }
         ui.add(
             egui::TextEdit::singleline(&mut self.columns)
                 .hint_text("Все или 1, 3, 5")

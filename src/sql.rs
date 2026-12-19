@@ -232,6 +232,27 @@ impl RecordSource for SqlTable {
         Ok(fields)
     }
 
+    fn declared_columns(&self) -> Option<&[String]> {
+        Some(self.columns())
+    }
+
+    fn nulls(&self, record: RecordRef<'_>) -> Result<Vec<bool>> {
+        let mut bytes = record.bytes;
+        let projection = self.projection(read_u32(&mut bytes)?)?;
+        let width = projection.map_or(self.columns.len(), <[usize]>::len);
+        let mut missing = vec![true; self.columns.len()];
+        for i in 0..width {
+            let column = projection.map_or(i, |order| order[i]);
+            let len = read_u32(&mut bytes)?;
+            if len != parser::NULL_LEN {
+                bytes = bytes.get(len as usize..).context("Неполное поле SQL")?;
+                missing[column] = false;
+            }
+        }
+        ensure!(bytes.is_empty(), "Лишние поля записи SQL");
+        Ok(missing)
+    }
+
     fn validate_fields(&self, fields: &[String]) -> Result<()> {
         ensure!(
             fields.len() == self.columns.len(),

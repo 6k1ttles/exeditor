@@ -5,9 +5,11 @@ use super::{bytes, ExeditorApp, ForegroundResult, JobControl, MUTED};
 use anyhow::Result;
 use eframe::egui::{self, RichText};
 use exeditor::{
-    cache::{self, BuildOutcome, BuildProgress, DiskPolicy, IoScheduler},
+    cache::{self, Accelerator, BuildOutcome, BuildProgress, DiskPolicy, IoScheduler},
+    filter::CompiledFilter,
     storage::CsvOptions,
 };
+use std::collections::{HashSet, VecDeque};
 use std::path::PathBuf;
 use std::sync::{atomic::Ordering, Arc};
 use std::thread::{self, JoinHandle};
@@ -35,6 +37,16 @@ struct Running {
     progress: Arc<BuildProgress>,
     rows: u64,
     hot: bool,
+    target: Option<Accelerator>,
+}
+
+fn label(target: Option<Accelerator>) -> String {
+    match target {
+        None => "Колонки и поиск".into(),
+        Some(Accelerator::Rows) => "Записи".into(),
+        Some(Accelerator::Record) => "Триграммы записей".into(),
+        Some(Accelerator::Column(i)) => format!("Триграммы · столбец {}", i + 1),
+    }
 }
 
 #[derive(Default)]
@@ -47,6 +59,11 @@ pub(super) struct CachePanel {
     requested: bool,
     label: String,
     retry: bool,
+    failed: Option<Accelerator>,
+    queue: VecDeque<Accelerator>,
+    seen: HashSet<Accelerator>,
+    ready: HashSet<Accelerator>,
+    summary_ready: bool,
 }
 
 impl CachePanel {
@@ -66,8 +83,39 @@ impl CachePanel {
         self.running.is_some()
     }
 
+    fn enqueue(&mut self, target: Accelerator) {
+        if !self.ready.contains(&target)
+            && !self.queue.contains(&target)
+            && !self
+                .running
+                .as_ref()
+                .is_some_and(|task| !task.control.is_cancelled() && task.target == Some(target))
+        {
+            self.queue.push_back(target);
+        }
+    }
+
+    pub fn request_rows(&mut self) {
+        self.enqueue(Accelerator::Rows);
+    }
+
+    /// The first record query requests rows. The second useful literal in
+    /// the same scope makes its inverted list worth building.
+    pub fn observe(&mut self, query: &CompiledFilter) {
+        for target in cache::targets(query) {
+            if target == Accelerator::Rows || !self.seen.insert(target) {
+                self.enqueue(target);
+            }
+        }
+    }
+
     pub fn cancel(&mut self) {
         self.requested = false;
+        self.queue.clear();
+        self.ready.clear();
+        self.seen.clear();
+        self.failed = None;
+        self.summary_ready = false;
         if let Some(task) = &self.running {
             task.control.cancel();
         }
@@ -129,28 +177,24 @@ impl CachePanel {
                 }
             });
         ui.weak(
-            "SSD хранит карты и маски. Очистите путь или задайте нулевую квоту для отключения.",
+            "SSD хранит карты, сводки, маски и порядок строк. Пустой путь или нулевая квота отключают SSD.",
         );
         pick
     }
 
     pub fn status(&mut self, ui: &mut egui::Ui) {
         ui.separator();
-        ui.label(
-            RichText::new("ПОКОЛОНОЧНЫЙ КЕШ")
-                .small()
-                .strong()
-                .color(MUTED),
-        );
+        ui.label(RichText::new("КЕШ И ПОИСК").small().strong().color(MUTED));
         if let Some(task) = &self.running {
             let rows = task.progress.rows.load(Ordering::Relaxed);
             let written = task.progress.written.load(Ordering::Relaxed);
+            let name = label(task.target);
             let label = if task.control.is_cancelled() {
                 "Остановка"
             } else if self.scheduler.busy() {
                 "Ожидание диска"
             } else {
-                "Подготовка"
+                name.as_str()
             };
             ui.add(
                 egui::ProgressBar::new(rows as f32 / task.rows.max(1) as f32)
@@ -158,14 +202,38 @@ impl CachePanel {
             );
             if ui.small_button("Остановить кеширование").clicked() {
                 task.control.cancel();
+                self.queue.clear();
             }
-        } else if self.requested {
+        } else if self.requested || !self.queue.is_empty() {
             ui.weak("Ожидание индекса и свободного диска");
         } else {
             ui.label(&self.label);
             if self.retry && ui.small_button("Повторить").clicked() {
-                self.switch();
+                self.retry = false;
+                if let Some(target) = self.failed.take() {
+                    self.enqueue(target);
+                } else {
+                    self.requested = true;
+                }
             }
+        }
+        let rows = self.ready.contains(&Accelerator::Rows);
+        let count = self.ready.len() - usize::from(rows);
+        if self.summary_ready || rows || count != 0 {
+            ui.weak(format!(
+                "{} · {} · триграммных индексов {}",
+                if self.summary_ready {
+                    "Поиск готов"
+                } else {
+                    "Без сводок"
+                },
+                if rows {
+                    "записи готовы"
+                } else {
+                    "исходник"
+                },
+                count,
+            ));
         }
         ui.weak(format!(
             "Резерв движка · {}",
@@ -187,10 +255,17 @@ impl ExeditorApp {
             let result = task.handle.join();
             if !self.cache.requested {
                 self.cache.retry = true;
+                self.cache.failed = task.target;
                 self.cache.label = match result {
                     _ if task.control.is_cancelled() => "Остановлен".into(),
                     Ok(Ok(outcome)) => {
                         self.cache.retry = false;
+                        self.cache.failed = None;
+                        if let Some(target) = task.target {
+                            self.cache.ready.insert(target);
+                        } else {
+                            self.cache.summary_ready = outcome.summary_ready;
+                        }
                         let state = if outcome.reused {
                             "Загружен"
                         } else {
@@ -203,14 +278,14 @@ impl ExeditorApp {
                         } else {
                             "HDD"
                         };
-                        format!("{state} · {tier}")
+                        format!("{} · {state} · {tier}", label(task.target))
                     }
                     Ok(Err(error)) => format!("Кеш недоступен · {error}"),
                     Err(_) => "Ошибка потока кеша".into(),
                 };
             }
         }
-        if !self.cache.requested
+        if (!self.cache.requested && self.cache.queue.is_empty())
             || self.closing
             || self.background.is_some()
             || self.pending_job.is_some()
@@ -238,9 +313,24 @@ impl ExeditorApp {
         let worker_progress = progress.clone();
         let scheduler = self.cache.scheduler.clone();
         let context = ctx.clone();
-        self.cache.requested = false;
+        let target = if self.cache.requested {
+            self.cache.requested = false;
+            None
+        } else {
+            self.cache.queue.pop_front()
+        };
         let handle = thread::spawn(move || {
-            let result = cache::build(table, rows, &scheduler, &worker_control, &worker_progress);
+            let result = match target {
+                Some(object) => cache::prepare(
+                    table,
+                    rows,
+                    object,
+                    &scheduler,
+                    &worker_control,
+                    &worker_progress,
+                ),
+                None => cache::build(table, rows, &scheduler, &worker_control, &worker_progress),
+            };
             context.request_repaint();
             result
         });
@@ -249,7 +339,8 @@ impl ExeditorApp {
             control,
             progress,
             rows,
-            hot,
+            hot: hot && target.is_none(),
+            target,
         });
     }
 
@@ -258,5 +349,81 @@ impl ExeditorApp {
             let path = rfd::FileDialog::new().pick_folder();
             Ok(ForegroundResult::CacheFolder(hot, path))
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use exeditor::filter::{Condition, Operator};
+    use exeditor::jobs::IoMode;
+    use std::fs;
+    use std::time::{Duration, Instant};
+
+    fn finish(app: &mut ExeditorApp, ctx: &egui::Context) {
+        let deadline = Instant::now() + Duration::from_secs(8);
+        loop {
+            app.poll(ctx);
+            app.poll_cache(ctx);
+            if app.foreground.is_none()
+                && app.background.is_none()
+                && app.pending_job.is_none()
+                && !app.cache.active()
+                && !app.cache.requested
+                && app.cache.queue.is_empty()
+            {
+                return;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "application cache worker did not finish"
+            );
+            thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    #[test]
+    fn second_use_builds_hdd_trigrams_and_short_queries_do_not_count() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("query.csv");
+        fs::write(&path, b"prefix,value\nshort,else\n").unwrap();
+        let ctx = egui::Context::default();
+        let mut app = ExeditorApp::new(&eframe::CreationContext::_new_kittest(ctx.clone()), None);
+        app.mode = IoMode::Fast;
+        app.request_open(Some(path), &ctx);
+        finish(&mut app, &ctx);
+        let query = |op, cols, value: &str| {
+            CompiledFilter::compile(vec![vec![Condition {
+                columns: cols,
+                operator: op,
+                value: value.into(),
+                case_sensitive: true,
+            }]])
+            .unwrap()
+        };
+        app.applied_expression = Some(query(Operator::Contains, vec![0], "pr"));
+        app.start_search(&ctx);
+        finish(&mut app, &ctx);
+        assert!(app.cache.seen.is_empty());
+        app.applied_expression = Some(query(Operator::Contains, vec![0], "prefix"));
+        app.start_search(&ctx);
+        finish(&mut app, &ctx);
+        assert!(app.cache.seen.contains(&Accelerator::Column(0)));
+        assert!(!app.cache.ready.contains(&Accelerator::Column(0)));
+        app.start_search(&ctx);
+        finish(&mut app, &ctx);
+        assert!(app.cache.ready.contains(&Accelerator::Column(0)));
+
+        app.applied_expression = Some(query(Operator::RecordContains, vec![], "prefix,value"));
+        app.start_search(&ctx);
+        finish(&mut app, &ctx);
+        assert!(app.cache.ready.contains(&Accelerator::Rows));
+        assert!(!app.cache.ready.contains(&Accelerator::Record));
+        app.start_search(&ctx);
+        finish(&mut app, &ctx);
+        assert!(app.cache.ready.contains(&Accelerator::Record));
+        assert!(app.error.is_none(), "{:?}", app.error);
+        app.cache.switch();
+        assert!(app.cache.seen.is_empty() && app.cache.ready.is_empty());
     }
 }

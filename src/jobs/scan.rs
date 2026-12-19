@@ -134,7 +134,7 @@ impl Block {
             let span =
                 &self.bytes[(start - self.base) as usize..(self.ends[i] - self.base) as usize];
             let fields = source.fields_with_edits(row, scan::view(start, span), delta)?;
-            self.selected[i] = u8::from(matcher.matches(&fields));
+            self.selected[i] = u8::from(matcher.matches_edited(source, &fields)?);
         }
         Ok(())
     }
@@ -228,8 +228,15 @@ pub(super) fn run(
     let mut tickets = Vec::with_capacity(wanted);
     for _ in 0..wanted {
         let record = source.options.max_record_bytes;
-        let ticket = if matcher.is_some() {
-            budget.reserve(record.saturating_mul(7).saturating_add(12 * super::MIB))
+        let ticket = if let Some(plan) = matcher {
+            // Complete records may need both decoded cells and another
+            // Unicode payload with quoting and case conversion.
+            let buffers = if plan.needs_record() { 12 } else { 7 };
+            budget.reserve(
+                record
+                    .saturating_mul(buffers)
+                    .saturating_add(12 * super::MIB),
+            )
         } else {
             budget.heavy(record.saturating_add(8 * super::MIB))
         };
@@ -360,6 +367,15 @@ mod tests {
 
     #[test]
     fn csv_search_merges_live_edits_and_undo_redo_on_both_sides_of_publication() {
+        verify_live_edits(false);
+    }
+
+    #[test]
+    fn record_search_merges_live_edits_and_keeps_the_persisted_mask_clean() {
+        verify_live_edits(true);
+    }
+
+    fn verify_live_edits(record_filter: bool) {
         use crate::delta::DeltaBuffer;
         use crate::filter::{Condition, Operator};
         use crate::jobs::{run_search, SearchOrigin, SearchState};
@@ -378,9 +394,13 @@ mod tests {
         let source = Source::open(&path, CsvOptions::default()).unwrap();
         let plan = CompiledFilter::compile(vec![vec![
             Condition {
-                columns: vec![0],
-                operator: Operator::Equals,
-                value: "keep".into(),
+                columns: if record_filter { vec![] } else { vec![0] },
+                operator: if record_filter {
+                    Operator::RecordContains
+                } else {
+                    Operator::Equals
+                },
+                value: if record_filter { "keep," } else { "keep" }.into(),
                 case_sensitive: true,
             },
             Condition {

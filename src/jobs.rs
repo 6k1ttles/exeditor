@@ -4,10 +4,12 @@
 mod cached;
 mod results;
 mod scan;
+mod sorted;
 mod table;
 
 pub use cached::SearchOrigin;
 pub use results::SearchState;
+pub use sorted::{run_sorted_export, SortedExport};
 pub use table::{run_filtered_sql_export, run_sql_export, run_table_search};
 
 use crate::cache::Paths;
@@ -451,7 +453,7 @@ pub fn run_filtered_export(
         source.validate()?;
         let _memory = source.policy().budget.reserve(128 * MIB)?;
         let mut temporary = export_file(&destination)?;
-        let mut reader = source.cursor();
+        let mut reader = crate::cache::cursor(&source, true, || check_control(&control))?;
         reader.set_sequential(true);
         let mut offset = 0;
         let mut row = 0;
@@ -478,7 +480,8 @@ pub fn run_filtered_export(
                 // A filtered record moved to byte zero may begin with a
                 // literal U+FEFF. Quote the field so it survives reopening.
                 let protect_initial_bom = status.matches == 0 && !wrote_bom && starts_with_bom;
-                let fields = if has_delta(&delta, row) || protect_initial_bom {
+                let edited = has_delta(&delta, row);
+                let fields = if edited || protect_initial_bom {
                     Some(
                         source
                             .fields_with_edits(row, record, &delta)
@@ -491,7 +494,9 @@ pub fn run_filtered_export(
                     true
                 } else if let Some(matcher) = &matcher {
                     match &fields {
-                        Some(values) => matcher.matches(values),
+                        Some(values) => {
+                            matcher.matches_record(source.as_ref(), record, values, edited)?
+                        }
                         None => matcher
                             .matches_original(&source, record, &mut match_scratch)
                             .with_context(|| format!("Строка {}", row + 1))?,

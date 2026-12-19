@@ -7,5 +7,6 @@ pub mod filter;
 pub mod index;
 pub mod jobs;
 pub mod records;
+pub mod sort;
 pub mod sql;
 pub mod storage;

@@ -30,6 +30,7 @@ pub(crate) struct Projection<'a> {
     terms: Vec<&'a Predicate>,
     alternatives: Vec<u32>,
     negative: u32,
+    pub(crate) candidates: u64,
     present: Vec<u32>,
     found: Vec<u32>,
 }
@@ -55,9 +56,14 @@ impl<'a> Projection<'a> {
             terms,
             alternatives,
             negative,
+            candidates: u64::MAX,
             present: vec![0; rows],
             found: vec![0; rows],
         }
+    }
+
+    pub fn possible(&self, row: usize) -> bool {
+        self.candidates & super::band(row) != 0
     }
 
     pub fn selected(&self, column: usize) -> u32 {
@@ -92,7 +98,11 @@ impl<'a> Projection<'a> {
         self.present
             .into_iter()
             .zip(self.found)
-            .map(|(present, found)| {
+            .enumerate()
+            .map(|(i, (present, found))| {
+                if self.candidates & super::band(i) == 0 {
+                    return 0;
+                }
                 let truth = present & (found ^ self.negative);
                 u8::from(self.alternatives.iter().any(|&and| and & !truth == 0))
             })

@@ -19,7 +19,7 @@ const DIR_HEADER: usize = 40;
 const ENTRY: usize = 4 + 32;
 
 /// Source locators use byte positions for CSV and tuple ordinals for SQL.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Group {
     pub first: u64,
     pub start: u64,
@@ -117,12 +117,51 @@ impl Pack {
         anyhow::bail!("Нет корректного groups.dir")
     }
 
+    /// Stream one verified dictionary projection. Unsupported text groups
+    /// let the caller discard the partial buckets and choose external runs.
+    pub fn symbols(
+        &mut self,
+        column: usize,
+        tick: &dyn Fn(usize) -> Result<()>,
+        mut visit: impl FnMut(Group, &[Option<&str>]) -> Result<()>,
+    ) -> Result<()> {
+        let mut dir = Input(&self.dir[DIR_HEADER..]);
+        let mut offset = 0u64;
+        while !dir.0.is_empty() {
+            tick(0)?;
+            let (group, columns) = Group::read(&mut dir)?;
+            let entries = columns.as_chunks::<ENTRY>().0;
+            if column >= entries.len() {
+                visit(group, &vec![None; group.count])?;
+            }
+            for (i, entry) in entries.iter().enumerate() {
+                let len = u32::from_le_bytes(entry[..4].try_into()?) as usize;
+                if column == i {
+                    self.file.seek(SeekFrom::Start(offset))?;
+                    let mut data = vec![0; len];
+                    for part in data.chunks_mut(CHUNK) {
+                        self.file.read_exact(part)?;
+                        tick(part.len())?;
+                    }
+                    ensure!(
+                        blake3::hash(&data).as_bytes() == &entry[4..],
+                        "Повреждён словарь"
+                    );
+                    visit(group, &column::symbols(&data, group.count)?)?;
+                }
+                offset += len as u64;
+            }
+        }
+        Ok(())
+    }
+
     /// On a damaged column the caller rereads just that group from the source.
     /// No row of a group becomes visible before all its predicates are known.
     pub fn scan(
         &mut self,
         filter: &CompiledFilter,
         control: &JobControl,
+        index: &mut super::SearchIndex,
         mut visit: impl FnMut(Group, Option<Vec<u8>>) -> Result<()>,
     ) -> Result<()> {
         let mut dir = Input(&self.dir[DIR_HEADER..]);
@@ -131,7 +170,16 @@ impl Pack {
         while !dir.0.is_empty() {
             control.checkpoint(0)?;
             let (group, columns) = Group::read(&mut dir)?;
+            let candidates = index.candidates(filter, group, control)?;
+            if candidates == 0 {
+                for entry in columns.as_chunks::<ENTRY>().0 {
+                    offset += u32::from_le_bytes(entry[..4].try_into()?) as u64;
+                }
+                visit(group, Some(vec![0; group.count]))?;
+                continue;
+            }
             let mut plan = Projection::new(filter, group.count);
+            plan.candidates = candidates;
             let mut valid = true;
             for (i, entry) in columns.as_chunks::<ENTRY>().0.iter().enumerate() {
                 let len = u32::from_le_bytes(entry[..4].try_into()?) as usize;

@@ -107,6 +107,27 @@ impl MatchBitmap {
         Ok(true)
     }
 
+    /// Count accepted rows strictly before a physical position. The
+    /// cumulative directory limits the scan to a single bitmap block.
+    pub fn rank(&self, end: u64) -> u64 {
+        if end >= self.rows {
+            return self.count();
+        }
+        let index = end as usize / ROWS;
+        let mut count = if index == 0 {
+            0
+        } else {
+            self.blocks[index - 1].through
+        };
+        let local = end as usize % ROWS;
+        let words = &self.blocks[index].words;
+        for word in &words[..local / 64] {
+            count += u64::from(word.count_ones());
+        }
+        let tail = words[local / 64] & ((1u64 << (local % 64)) - 1);
+        count + u64::from(tail.count_ones())
+    }
+
     /// Map a position in the filtered view to its original ordinal. Binary
     /// search skips empty blocks too, even for an extremely sparse result.
     pub fn select(&self, rank: u64) -> Option<u64> {

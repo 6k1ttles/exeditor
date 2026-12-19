@@ -6,8 +6,9 @@
 
 use crate::cache::TableId;
 use crate::delta::DeltaSnapshot;
-use crate::storage::Source;
+use crate::storage::{CsvOptions, Encoding, Source};
 use anyhow::{Context, Result};
+use std::borrow::Cow;
 use std::sync::Arc;
 
 /// Identity within a table and the cursor needed to fetch that original row.
@@ -74,6 +75,17 @@ pub trait RecordSource: Send + Sync {
     /// Decode original values, including format-specific escaping.
     fn decode(&self, record: RecordRef<'_>) -> Result<Vec<String>>;
 
+    /// Distinguish SQL NULL and omitted fields from literal text "NULL".
+    /// An empty mask means every present value is a string.
+    fn nulls(&self, _record: RecordRef<'_>) -> Result<Vec<bool>> {
+        Ok(Vec::new())
+    }
+
+    /// SQL headings are metadata. A CSV header, if present, is record zero.
+    fn declared_columns(&self) -> Option<&[String]> {
+        None
+    }
+
     /// Validate the entire prospective row, including encoding and size limits.
     fn validate_fields(&self, fields: &[String]) -> Result<()>;
 
@@ -88,6 +100,48 @@ pub trait RecordSource: Send + Sync {
         apply_edits(&mut fields, row, delta)?;
         Ok(fields)
     }
+}
+
+/// The unedited CSV payload keeps redundant quotes, delimiters and embedded
+/// line endings. SQL frames are private storage, so expose the projected CSV.
+pub(crate) fn record_text<'a>(
+    table: &impl RecordSource,
+    record: RecordRef<'a>,
+    fields: &[String],
+) -> Result<Cow<'a, str>> {
+    match table.cache_origin() {
+        Some((source, TableId::Csv)) => match source.options.encoding {
+            Encoding::Utf8 => {
+                let bytes = if record.offset == 0 {
+                    record
+                        .bytes
+                        .strip_prefix(crate::csv::UTF8_BOM)
+                        .unwrap_or(record.bytes)
+                } else {
+                    record.bytes
+                };
+                Ok(Cow::Borrowed(std::str::from_utf8(bytes)?))
+            }
+            encoding => Ok(Cow::Owned(crate::csv::decode_bytes(
+                record.bytes,
+                encoding,
+            )?)),
+        },
+        _ => Ok(Cow::Owned(render(fields, b',')?)),
+    }
+}
+
+/// Encode Unicode cells with exactly the quoting rules of a CSV export.
+/// The decoded text of a Windows-1251 row may exceed its source byte limit.
+pub(crate) fn render(fields: &[String], delimiter: u8) -> Result<String> {
+    let options = CsvOptions {
+        delimiter,
+        encoding: Encoding::Utf8,
+        max_record_bytes: usize::MAX,
+    };
+    Ok(String::from_utf8(crate::csv::encode_record(
+        fields, &options,
+    )?)?)
 }
 
 /// Apply all changes in one pass and report whether the row was touched.
