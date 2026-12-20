@@ -18,15 +18,70 @@
   <text x="51" y="193" fill="#B9CDD2" font-family="Segoe UI,Arial,sans-serif" font-size="23">Out-of-core CSV &amp; SQL editor</text>
   <rect x="50" y="236" width="204" height="34" rx="17" fill="#203D43"/>
   <text x="69" y="258" fill="#75E4CA" font-family="Segoe UI,Arial,sans-serif" font-size="13" letter-spacing="1.1">RUST / NATIVE DESKTOP</text>
-  <g transform="translate(680 52)">
-    <rect width="474" height="226" rx="12" fill="#111C27" stroke="#31454F"/>
-    <path d="M1 39H473" stroke="#31454F"/>
-    <circle cx="21" cy="20" r="4" fill="#44606B"/><circle cx="37" cy="20" r="4" fill="#44606B"/><circle cx="53" cy="20" r="4" fill="#41D4B4"/>
-    <text x="75" y="24" fill="#96ADB8" font-family="monospace" font-size="11">data.csv</text>
-    <path d="M50 40V200M175 40V200M323 40V200M0 76H474M0 111H474M0 146H474M0 181H474" stroke="#273A46"/>
-    <rect x="51" y="112" width="123" height="33" fill="#1C4B48"/>
-    <g fill="#A7C0CA" font-family="monospace" font-size="12"><text x="16" y="63">#</text><text x="67" y="63">id</text><text x="191" y="63">value</text><text x="339" y="63">status</text><text x="16" y="98">1</text><text x="67" y="98">100001</text><text x="191" y="98">Alpine</text><text x="339" y="98" fill="#41D4B4">active</text><text x="16" y="133">2</text><text x="67" y="133" fill="#78E7CD">100002</text><text x="191" y="133">Northwind</text><text x="339" y="133" fill="#41D4B4">active</text><text x="16" y="168">3</text><text x="67" y="168">100003</text><text x="191" y="168">Summit</text><text x="339" y="168">pending</text></g>
-    <rect x="16" y="202" width="123" height="5" rx="2.5" fill="#263D49"/><rect x="16" y="202" width="48" height="5" rx="2.5" fill="url(#accent)"/>
-    <text x="151" y="209" fill="#78919E" font-family="monospace" font-size="10">streaming / bounded buffers</text>
+  <defs>
+    <clipPath id="editor-preview"><rect width="632" height="266" rx="9"/></clipPath>
+  </defs>
+  <g transform="translate(529 32)">
+    <rect x="2" y="6" width="632" height="266" rx="10" fill="#071721" opacity=".48"/>
+    <g clip-path="url(#editor-preview)" font-family="Segoe UI,Arial,sans-serif" font-size="9.5" fill="#e8eaed">
+      <rect width="632" height="266" fill="#262520"/>
+      <rect width="632" height="126" fill="#2b2d30"/>
+      <rect width="632" height="24" fill="#222427"/>
+      <rect x="11" y="7" width="13" height="11" rx="3" fill="#3080d6"/>
+      <path d="M14 10h7m-7 3h7m-7 3h5" fill="none" stroke="#fff" stroke-width=".7"/>
+      <text x="40" y="15.7" >Файл</text>
+      <text x="77" y="15.7" >Правка</text>
+      <text x="124" y="15.7" >Поиск</text>
+      <text x="167" y="15.7" >CSV</text>
+      <text x="199" y="15.7" >Сортировка</text>
+      <text x="279" y="15.7" >Вид</text>
+      <text x="316" y="15.7" >Статистика</text>
+      <text x="386" y="15.7" >Настройки</text>
+      <text x="456" y="15.7" >Справка</text>
+      <path d="M0 24h632M0 50h632M0 78h632M0 103h632" stroke="#42454b"/>
+      <text x="10" y="40.5" font-weight="700">CSV</text>
+      <rect x="38" y="29" width="58" height="17" fill="#244a73" rx="3" stroke="#56a2f0" stroke-width=".7"/><text x="67" y="40.6" text-anchor="middle">Запятая</text>
+      <rect x="100" y="29" width="69" height="17" fill="#36393e" rx="3" stroke="#50545c" stroke-width=".7"/><text x="134.5" y="40.6" text-anchor="middle">Табуляция</text>
+      <rect x="173" y="29" width="78" height="17" fill="#36393e" rx="3" stroke="#50545c" stroke-width=".7"/><text x="212" y="40.6" text-anchor="middle">Точка с запятой</text>
+      <rect x="255" y="29" width="50" height="17" fill="#36393e" rx="3" stroke="#50545c" stroke-width=".7"/><text x="280" y="40.6" text-anchor="middle">UTF-8</text>
+      <rect x="384" y="29" width="34" height="17" fill="#36393e" rx="3" stroke="#50545c" stroke-width=".7"/><text x="401" y="40.6" text-anchor="middle">A–Z</text>
+      <rect x="422" y="29" width="34" height="17" fill="#36393e" rx="3" stroke="#50545c" stroke-width=".7"/><text x="439" y="40.6" text-anchor="middle">Z–A</text>
+      <rect x="460" y="29" width="34" height="17" fill="#36393e" rx="3" stroke="#50545c" stroke-width=".7"/><text x="477" y="40.6" text-anchor="middle">0–9</text>
+      <rect x="498" y="29" width="33" height="17" fill="#36393e" rx="3" stroke="#50545c" stroke-width=".7"/><text x="514.5" y="40.6" text-anchor="middle">9–0</text>
+      <rect x="535" y="29" width="45" height="17" fill="#36393e" rx="3" stroke="#50545c" stroke-width=".7"/><text x="557.5" y="40.6" text-anchor="middle">Дл. ↑</text>
+      <rect x="584" y="29" width="36" height="17" fill="#36393e" rx="3" stroke="#50545c" stroke-width=".7"/><text x="602" y="40.6" text-anchor="middle">Сброс</text>
+      <text x="312" y="40.5" font-weight="600">Сортировка</text>
+      <text x="11" y="67.1" font-weight="600">Ячейка</text>
+      <rect x="57" y="55" width="563" height="18" fill="#1c1d20" rx="3" stroke="#42454b"/>
+      <text x="64" y="67.2" font-family="Consolas,monospace">Казань</text>
+      <text x="11" y="94.7" font-weight="600">Поиск</text>
+      <rect x="57" y="82" width="161" height="17" fill="#1c1d20" rx="3" stroke="#42454b"/>
+      <text x="64" y="93.8" fill="#a4aab3">Текст или шаблон…</text>
+      <rect x="224" y="82" width="42" height="17" fill="#36393e" rx="3" stroke="#50545c" stroke-width=".7"/><text x="245" y="93.6" text-anchor="middle">Найти</text>
+      <text x="272" y="93.8" fill="#a4aab3">Весь файл</text>
+      <rect x="330" y="82" width="39" height="17" fill="#36393e" rx="3" stroke="#50545c" stroke-width=".7"/><text x="349.5" y="93.6" text-anchor="middle">Regex</text><rect x="375" y="82" width="25" height="17" fill="#36393e" rx="3" stroke="#50545c" stroke-width=".7"/><text x="387.5" y="93.6" text-anchor="middle">Aa</text><rect x="406" y="82" width="72" height="17" fill="#36393e" rx="3" stroke="#50545c" stroke-width=".7"/><text x="442" y="93.6" text-anchor="middle">Вся запись</text><rect x="484" y="82" width="54" height="17" fill="#36393e" rx="3" stroke="#50545c" stroke-width=".7"/><text x="511" y="93.6" text-anchor="middle">Фильтр</text><rect x="544" y="82" width="39" height="17" fill="#36393e" rx="3" stroke="#50545c" stroke-width=".7"/><text x="563.5" y="93.6" text-anchor="middle">Сброс</text>
+      <rect x="10" y="106" width="108" height="19" fill="#36393e" rx="3"/>
+      <text x="20" y="119" >пример.csv</text>
+      <path d="M12 124h104" stroke="#56a2f0" stroke-width="1.5"/>
+      <rect x="0" y="126" width="632" height="19" fill="#1e1e1c" />
+      <rect x="0" y="145" width="50" height="102" fill="#22221f" />
+      <rect x="156" y="162" width="132" height="17" fill="#ccffcc" stroke="#198f55" stroke-width="1.2"/>
+      <path d="M0 126h632m0 19H0m0 17h632m0 17H0m0 17h632m0 17H0m0 17h632m0 17H0 M50 126v121m106-121v121m132-121v121m151-121v121" fill="none" stroke="#43433c" stroke-width=".8"/>
+      <text x="25" y="139" text-anchor="middle" fill="#c6cbd1" font-weight="600">#</text>
+      <text x="103" y="139" text-anchor="middle" fill="#c6cbd1" font-weight="600">id</text>
+      <text x="222" y="139" text-anchor="middle" fill="#c6cbd1" font-weight="600">Город</text>
+      <text x="363" y="139" text-anchor="middle" fill="#c6cbd1" font-weight="600">Сумма</text>
+      <text x="532" y="139" text-anchor="middle" fill="#c6cbd1" font-weight="600">Статус</text>
+      <g font-family="Consolas, 'DejaVu Sans Mono', monospace" font-size="10"><text x="24" y="159" fill="#a4aab3" text-anchor="middle">1</text><text x="66" y="159" >100001</text><text x="167" y="159" >Пермь</text><text x="299" y="159" >18 420.00</text><text x="451" y="159" >Активна</text>
+<text x="24" y="176" fill="#a4aab3" text-anchor="middle">2</text><text x="66" y="176" >100002</text><text x="167" y="176" fill="#09251a" >Казань</text><text x="299" y="176" >63 850.50</text><text x="451" y="176" >Активна</text>
+<text x="24" y="193" fill="#a4aab3" text-anchor="middle">3</text><text x="66" y="193" >100003</text><text x="167" y="193" >Тверь</text><text x="299" y="193" >12 990.00</text><text x="451" y="193" >Новая</text>
+<text x="24" y="210" fill="#a4aab3" text-anchor="middle">4</text><text x="66" y="210" >100004</text><text x="167" y="210" >Томск</text><text x="299" y="210" >41 360.00</text><text x="451" y="210" >Активна</text>
+<text x="24" y="227" fill="#a4aab3" text-anchor="middle">5</text><text x="66" y="227" >100005</text><text x="167" y="227" >Уфа</text><text x="299" y="227" >29 760.25</text><text x="451" y="227" >Новая</text>
+<text x="24" y="244" fill="#a4aab3" text-anchor="middle">6</text><text x="66" y="244" >100006</text><text x="167" y="244" >Омск</text><text x="299" y="244" >55 240.00</text><text x="451" y="244" >Активна</text></g>
+      <rect x="0" y="247" width="632" height="19" fill="#222427" />
+      <text x="11" y="260" fill="#a4aab3" font-size="9">Строка 2, столбец 2   ·   UTF-8   ·   6 строк</text>
+      <text x="619" y="260" text-anchor="end" fill="#a4aab3" font-size="9">Готово</text>
+    </g>
+    <rect width="632" height="266" rx="9" stroke="#6b8793" stroke-opacity=".7" fill="none"/>
   </g>
 </svg>
