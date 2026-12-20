@@ -1,6 +1,6 @@
 <div align="center">
 
-<img src="https://capsule-render.vercel.app/api?type=waving&amp;color=0%3A0B1C3B%2C58%3A13445A%2C100%3A047857&amp;height=218&amp;section=header&amp;text=ExEditor&amp;fontSize=70&amp;fontColor=F0FDF9&amp;fontAlignY=39&amp;desc=Out-of-core%20CSV%20%26%20SQL%20editor&amp;descAlignY=62&amp;descSize=17" width="100%" alt="ExEditor — Out-of-core CSV &amp; SQL editor">
+<img src="docs/assets/cover.svg" width="100%" alt="ExEditor — Out-of-core CSV &amp; SQL editor">
 
 <a href="docs/BENCHMARKS.md"><img src="https://readme-typing-svg.demolab.com?font=JetBrains+Mono&amp;size=22&amp;duration=2900&amp;pause=1350&amp;color=07827A&amp;center=true&amp;vCenter=true&amp;width=930&amp;height=46&amp;lines=27.8%20GiB%20CSV%20on%20HDD%20%C2%B7%20~50%20MB%20RAM%3B18.2%20ms%20cold-RAM%20reopen%20via%20rows.nav%3BSQL%20dumps%20without%20a%20DBMS%3BNative%20Rust%20%2B%20egui%20%C2%B7%20Windows%20%26%20macOS" width="930" alt="27.8 GiB CSV on HDD, about 50 MB RAM. 18.2 ms reopen via rows.nav after clearing Standby. SQL dumps without a DBMS. Native Rust and egui for Windows and macOS."></a>
 
