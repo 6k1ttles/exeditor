@@ -1,37 +1,57 @@
+<div align="center">
+
+<img src="https://capsule-render.vercel.app/api?type=waving&amp;color=0%3A0B1C3B%2C58%3A13445A%2C100%3A047857&amp;height=218&amp;section=header&amp;text=ExEditor&amp;fontSize=70&amp;fontColor=F0FDF9&amp;fontAlignY=39&amp;desc=Out-of-core%20CSV%20%26%20SQL%20editor&amp;descAlignY=62&amp;descSize=17" width="100%" alt="ExEditor — Out-of-core CSV &amp; SQL editor">
+
+<a href="docs/BENCHMARKS.md"><img src="https://readme-typing-svg.demolab.com?font=JetBrains+Mono&amp;size=22&amp;duration=2900&amp;pause=1350&amp;color=07827A&amp;center=true&amp;vCenter=true&amp;width=930&amp;height=46&amp;lines=27.8%20GiB%20CSV%20on%20HDD%20%C2%B7%20~50%20MB%20RAM%3B18.2%20ms%20cold-RAM%20reopen%20via%20rows.nav%3BSQL%20dumps%20without%20a%20DBMS%3BNative%20Rust%20%2B%20egui%20%C2%B7%20Windows%20%26%20macOS" width="930" alt="27.8 GiB CSV on HDD, about 50 MB RAM. 18.2 ms reopen via rows.nav after clearing Standby. SQL dumps without a DBMS. Native Rust and egui for Windows and macOS."></a>
+
+[![Rust](https://img.shields.io/badge/Rust-2021-D86537?style=for-the-badge&logo=rust&logoColor=white)](Cargo.toml)
+[![eframe / egui](https://img.shields.io/badge/eframe%20%2F%20egui-0.31-5961D4?style=for-the-badge&logo=github&logoColor=white)](Cargo.toml)
+[![Tests 152 passed](https://img.shields.io/badge/tests-152%20passed-168455?style=for-the-badge&logo=rust&logoColor=white)](#проверки)
+[![Clippy clean](https://img.shields.io/badge/Clippy-clean-0B7255?style=for-the-badge&logo=rust&logoColor=white)](#проверки)
+
+[![Windows & macOS ARM64](https://img.shields.io/badge/desktop-Windows%20%26%20macOS%20ARM64-145EB2?style=for-the-badge&logo=apple&logoColor=white)](#быстрый-старт)
+[![Native GPU / No Web](https://img.shields.io/badge/Native%20GPU-No%20Web-087F8C?style=for-the-badge&logo=opengl&logoColor=white)](#архитектура)
+[![MIT](https://img.shields.io/badge/License-MIT-7C52B5?style=for-the-badge&logo=opensourceinitiative&logoColor=white)](LICENSE)
+
+</div>
+
 # ExEditor
 
 **Out-of-core редактор сверхбольших CSV и текстовых SQL-дампов на Rust**
 
-[![Rust](https://img.shields.io/badge/Rust-edition_2021-dea584?style=flat-square&logo=rust&logoColor=white)](Cargo.toml)
-[![eframe/egui](https://img.shields.io/badge/eframe%20%2F%20egui-0.31-5673d0?style=flat-square)](Cargo.toml)
-[![152 tests passing](https://img.shields.io/badge/tests-152%20passing-20884a?style=flat-square)](#проверки)
-[![Clippy -D warnings](https://img.shields.io/badge/clippy--D%20warnings-20884a?style=flat-square)](#проверки)
-[![Windows and macOS](https://img.shields.io/badge/target-Windows%20%2F%20macOS%20aarch64--apple--darwin-237c99?style=flat-square)](#быстрый-старт)
-[![Native GPU / No Web](https://img.shields.io/badge/renderer-Native%20GPU%20%2F%20No%20Web-39465d?style=flat-square)](#архитектура)
-[![MIT](https://img.shields.io/badge/license-MIT-64748b?style=flat-square)](LICENSE)
-
 ExEditor показывает первую страницу CSV, пока в фоне строится карта строк. Данные остаются на диске. Интерфейс на eframe/egui с OpenGL использует знакомую по EmEditor компоновку. Над табличной сеткой расположены меню, быстрые команды, строка ячейки и поиск. CSV поддерживает режимы **Standard** с кавычками по RFC 4180 и **Literal** («Без кавычек», переключатель «Игнорировать кавычки»). SQL-дампы с `CREATE TABLE` и `INSERT INTO … VALUES` разбираются потоково в таблицы без выполнения SQL и развёртывания СУБД.
 
-[Короткий результат](#короткий-результат) · [Возможности](#возможности) · [Быстрый старт](#быстрый-старт) · [Архитектура](#архитектура) · [Проверки](#проверки) · [Ограничения](#ограничения)
+[Короткий результат](#короткий-результат) · [Зачем я сделал ExEditor](#зачем-я-сделал-exeditor) · [Возможности](#возможности) · [Быстрый старт](#быстрый-старт) · [Архитектура](#архитектура) · [Проверки](#проверки) · [Ограничения](#ограничения)
 
 ## Короткий результат
 
 Ручные замеры на Windows, Intel Core i5‑14600KF, 32 ГиБ DDR4 и HDD. EmEditor Professional 64-bit 25.3.0.
 
-| Набор | Сценарий | ExEditor | EmEditor |
-| --- | --- | ---: | ---: |
-| A · 107.1 МиБ | Повторное открытие, тёплый файловый кеш ОС | **0.9–9.6 мс** с `rows.nav` | 219 мс |
-| A · 107.1 МиБ | Поиск с `Aa`, 1 совпадение, тёплый кеш ОС | 27.8 мс | **11–14 мс** |
-| B · 896.5 МиБ | Поиск телефона с `Aa` | **37.9–39.1 мс** с `columns.pack` | 87 мс |
-| B · 896.5 МиБ | Повтор того же запроса | **6.6–15.3 мс** с `.mask` | 750 мс, 1 поток |
-| C · 27.8 ГиБ | Первый полный проход по строкам[^endpoints] | **171.91 с** на `rows.nav` | 775 с (774.963 с) |
-| C · 27.8 ГиБ | Новый запрос по столбцу[^cache-cost] | **0.25–3.52 с** с триграммами | Поиск телефона с `Aa` прерван ошибкой нехватки памяти при 17.8 ГБ |
+| Набор | Сценарий | ExEditor | EmEditor | Выигрыш / Победитель |
+| --- | --- | ---: | ---: | --- |
+| A · 107.1 МиБ | Повторное открытие, тёплый файловый кеш ОС | **0.9–9.6 мс** с `rows.nav` | 219 мс | **🏆 ExEditor · 23–243×** |
+| A · 107.1 МиБ | Поиск без `Aa`, тёплый файловый кеш ОС | **42.2 мс** по колонкам, **29.8 мс** с триграммами | 205 мс | **🏆 ExEditor · 4.9–6.9×** |
+| A · 107.1 МиБ | Поиск с `Aa`, 1 совпадение, тёплый кеш ОС | 27.8 мс | **11–14 мс** | **EmEditor · 2.0–2.5×** |
+| B · 896.5 МиБ | Поиск телефона с `Aa` | **37.9–39.1 мс** с `columns.pack` | 87 мс | **🏆 ExEditor · 2.2–2.3×** |
+| B · 896.5 МиБ | Повтор того же запроса | **6.6–15.3 мс** с `.mask` | 750 мс, 1 поток | **🏆 ExEditor · 49–114×** |
+| C · 27.8 ГиБ | Первый полный проход по строкам[^endpoints] | **171.91 с** на `rows.nav` | 775 с (774.963 с) | **🏆 ExEditor · 4.5×** по наблюдавшемуся времени |
+| C · 27.8 ГиБ | Повторное открытие после RAMMap | **18.2 мс** с `rows.nav` | — | **Готовая навигация** |
+| C · 27.8 ГиБ | Новый запрос по столбцу[^cache-cost] | **0.25–3.52 с** с триграммами | Поиск телефона с `Aa` завершился ошибкой нехватки памяти при 17.8 ГБ | **🏆 ExEditor · запрос выполнен** |
+| C · 27.8 ГиБ | Наблюдаемая память GUI после открытия | **~50 МБ** | ~1.5 ГБ | **🏆 ExEditor · ~30× меньше RAM** |
 
 [^endpoints]: Для ExEditor измерено время построения навигации. Первая страница появилась за 3.7 мс. Для EmEditor взято время полного открытия из его отчёта.
 [^cache-cost]: Для ExEditor уже были построены поколоночный кеш и триграммы. На Наборе C их подготовка заняла 833.69 с для `columns.pack`, 193.40 с и 213.80 с для двух триграммных индексов. Общий объём кеша — 18.6 ГиБ на HDD.
 
 > [!NOTE]
-> Жирным отмечен меньший результат в конкретной строке или успешно завершившаяся операция. Это ручные прогоны с разными режимами приложений и состояниями кеша. Условия каждого сравнения, память процесса и цена подготовки кеша приведены в [отчёте о замерах](docs/BENCHMARKS.md).
+> Множители рассчитаны по опубликованным временам и округлены. На горячем запросе с учётом регистра EmEditor выигрывает. Быстрые запросы ExEditor с триграммами и масками используют подготовленный кеш. Режимы работы, графики и цена подготовки кеша приведены в [отчёте о замерах](docs/BENCHMARKS.md).
+
+## Зачем я сделал ExEditor
+
+На Windows я привык работать с большими CSV в EmEditor. Когда на HDD лежит файл на десятки гигабайт, я хочу сразу открыть таблицу, прокрутить её и найти нужные строки. На одном из таких файлов поиск занял 17.8 ГБ памяти и завершился ошибкой её нехватки. Пока редактор читал диск и окно поиска переставало отвечать, пользоваться ПК было тяжело. [Протокол Набора C](docs/BENCHMARKS.md#набор-c)
+
+На Mac я тогда запускал Windows в виртуальной машине ради привычной работы с CSV. Просмотреть содержимое файла можно было в текстовом или hex-редакторе, а для фильтрации и правок мне нужна была таблица. Я сделал этот рабочий процесс нативным для Windows и macOS на Rust, egui и OpenGL. Сейчас у EmEditor тоже есть отдельная версия для macOS 26 на Apple Silicon. [Платформы EmEditor](https://www.emeditor.com/download/)
+
+Та же задача возникала с текстовыми SQL-дампами. Чтобы просмотреть таблицы, достаточно открыть дамп и выбрать вкладку. Разворачивать MySQL или PostgreSQL для этого не нужно.
 
 ## Возможности
 
