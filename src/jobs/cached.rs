@@ -137,7 +137,12 @@ impl<S: RecordSource> QueryRun<'_, S> {
                 check_control(self.control)?;
                 return Ok(false);
             };
-            self.state.lock().unwrap_or_else(|e| e.into_inner()).origin = origin;
+            let trigrams_used = index.inverted_count();
+            {
+                let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                state.origin = origin;
+                state.trigrams_used = trigrams_used;
+            }
             let mut draft = self.draft();
             let mut emit = |group: Group, cached: Option<Vec<u8>>| {
                 let mut flags = match cached {
@@ -152,9 +157,15 @@ impl<S: RecordSource> QueryRun<'_, S> {
                 Ok(())
             };
             if let Some(mut pack) = columns {
-                pack.scan(self.filter, self.control, &mut index, emit)?;
+                let stats = pack.scan(self.filter, self.control, &mut index, emit)?;
+                let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                state.total_groups = stats.total_groups;
+                state.pruned_groups = stats.pruned_groups;
+                state.trigrams_used = stats.trigrams_used;
             } else {
                 let mut packed = packed;
+                let mut total_groups = 0u32;
+                let mut pruned_groups = 0u32;
                 let mut i = 0;
                 loop {
                     let group = match &packed {
@@ -163,7 +174,9 @@ impl<S: RecordSource> QueryRun<'_, S> {
                     };
                     let Some(group) = group else { break };
                     let candidates = index.candidates(self.filter, group, self.control)?;
+                    total_groups = total_groups.saturating_add(1);
                     let cached = if candidates == 0 {
+                        pruned_groups = pruned_groups.saturating_add(1);
                         Some(vec![0; group.count])
                     } else if let Some(block) =
                         packed.as_mut().and_then(|pack| pack.read(i, tick).ok())
@@ -188,6 +201,9 @@ impl<S: RecordSource> QueryRun<'_, S> {
                     emit(group, cached)?;
                     i += 1;
                 }
+                let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                state.total_groups = total_groups;
+                state.pruned_groups = pruned_groups;
             }
             self.save(draft)?;
         }

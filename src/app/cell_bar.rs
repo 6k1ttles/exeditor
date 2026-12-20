@@ -136,7 +136,8 @@ impl ExeditorApp {
                 } else {
                     self.cell.edit_on_load = true;
                     self.cell.edit_inline = true;
-                    if !self.cell.pending && self.foreground.is_none() && self.cell.chars.is_none() {
+                    if !self.cell.pending && self.foreground.is_none() && self.cell.chars.is_none()
+                    {
                         self.cell.pending = true;
                     }
                     ctx.request_repaint();
@@ -520,7 +521,9 @@ impl ExeditorApp {
                                             .truncate()
                                             .sense(egui::Sense::click()),
                                         )
-                                        .on_hover_text("Нажмите, чтобы продолжить редактирование здесь")
+                                        .on_hover_text(
+                                            "Нажмите, чтобы продолжить редактирование здесь",
+                                        )
                                         .clicked()
                                     })
                                     .inner

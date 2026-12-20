@@ -506,7 +506,7 @@ mod tests {
         let ctx = egui::Context::default();
         let mut app = ExeditorApp::new(&eframe::CreationContext::_new_kittest(ctx.clone()), None);
         app.mode = IoMode::Fast;
-        app.request_open(Some(path), &ctx);
+        app.open_now(Some(path), &ctx);
         finish(&mut app, &ctx);
         let query = |op, cols, value: &str| {
             CompiledFilter::compile(vec![vec![Condition {

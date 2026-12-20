@@ -62,6 +62,29 @@ impl<'a> Projection<'a> {
         }
     }
 
+    pub fn reset(&mut self, rows: usize) {
+        self.candidates = u64::MAX;
+        self.present.clear();
+        self.present.resize(rows, 0);
+        self.found.clear();
+        self.found.resize(rows, 0);
+    }
+
+    /// Whole-block SIMD pre-check is exact when this column evaluates one
+    /// positive case-sensitive substring predicate with no negative bits.
+    pub fn single_positive_contains(
+        &self,
+        selected: u32,
+    ) -> Option<&memchr::memmem::Finder<'static>> {
+        if selected.count_ones() != 1 || (selected & self.negative) != 0 {
+            return None;
+        }
+        let term = self.terms[selected.trailing_zeros() as usize];
+        (term.operator == Operator::Contains && term.case_sensitive)
+            .then_some(term.finder.as_ref())
+            .flatten()
+    }
+
     pub fn possible(&self, row: usize) -> bool {
         self.candidates & super::band(row) != 0
     }
@@ -77,11 +100,11 @@ impl<'a> Projection<'a> {
     }
 
     /// Constant, run and dictionary values are tested once per distinct entry.
-    pub fn evaluate(&self, mut selected: u32, value: &str) -> u32 {
+    pub fn evaluate_with(&self, mut selected: u32, value: &str, scratch: &mut Vec<u8>) -> u32 {
         let mut matches = 0;
         while selected != 0 {
             let i = selected.trailing_zeros() as usize;
-            if self.terms[i].test_cell(value) {
+            if self.terms[i].test_cell_with(value, scratch) {
                 matches |= 1 << i;
             }
             selected &= selected - 1;
@@ -94,12 +117,12 @@ impl<'a> Projection<'a> {
         self.found[row] |= matched;
     }
 
-    pub fn finish(self) -> Vec<u8> {
+    pub fn to_flags(&self) -> Vec<u8> {
         self.present
-            .into_iter()
-            .zip(self.found)
+            .iter()
+            .zip(&self.found)
             .enumerate()
-            .map(|(i, (present, found))| {
+            .map(|(i, (&present, &found))| {
                 if self.candidates & super::band(i) == 0 {
                     return 0;
                 }
@@ -107,6 +130,11 @@ impl<'a> Projection<'a> {
                 u8::from(self.alternatives.iter().any(|&and| and & !truth == 0))
             })
             .collect()
+    }
+
+    #[cfg(test)]
+    pub fn finish(self) -> Vec<u8> {
+        self.to_flags()
     }
 }
 

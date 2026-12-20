@@ -280,11 +280,7 @@ impl ExeditorApp {
                     label.push_str(&format!(" #{}", idx + 1));
                 }
             }
-            let header_fg = if selected {
-                theme::INK
-            } else {
-                theme::TEXT
-            };
+            let header_fg = if selected { theme::INK } else { theme::TEXT };
             let text_pos = if sort_mark.is_some() {
                 pos2(rect.center().x - 6.0, rect.center().y)
             } else {
@@ -425,12 +421,7 @@ impl ExeditorApp {
                 let highlighted = current || col_selected;
                 if is_inline {
                     painter.rect_filled(r, 0.0, theme::INPUT_BG);
-                    painter.rect_stroke(
-                        r,
-                        0.0,
-                        (1.5, theme::CELL_FOCUS),
-                        egui::StrokeKind::Inside,
-                    );
+                    painter.rect_stroke(r, 0.0, (1.5, theme::CELL_FOCUS), egui::StrokeKind::Inside);
                     inline_rect = Some(r.shrink2(vec2(1.0, 1.0)));
                     continue;
                 }
@@ -438,12 +429,7 @@ impl ExeditorApp {
                     painter.rect_filled(r, 0.0, theme::SELECTED);
                 }
                 if current {
-                    painter.rect_stroke(
-                        r,
-                        0.0,
-                        (1.5, theme::CELL_FOCUS),
-                        egui::StrokeKind::Inside,
-                    );
+                    painter.rect_stroke(r, 0.0, (1.5, theme::CELL_FOCUS), egui::StrokeKind::Inside);
                 }
                 if id >= row.column_count {
                     continue;
@@ -506,7 +492,10 @@ impl ExeditorApp {
             self.inline_cell_input(&mut child, rect, font, ctx);
         }
         if let Some((target, sample, clipped)) = selection {
-            self.select_cell(target, &sample, clipped, response.double_clicked(), ctx);
+            // Only treat a double-click as edit when it lands on the already selected cell;
+            // rapid single-clicks across two different cells share the same body widget ID.
+            let edit = response.double_clicked() && self.cell.target == Some(target);
+            self.select_cell(target, &sample, clipped, edit, ctx);
         }
     }
 
@@ -560,13 +549,19 @@ impl ExeditorApp {
             ui.close_menu();
         }
         ui.separator();
-        if ui.add(egui::Button::new("Скрыть столбец").frame(false)).clicked() {
+        if ui
+            .add(egui::Button::new("Скрыть столбец").frame(false))
+            .clicked()
+        {
             self.grid.columns[id].hidden = true;
             self.grid.rebuild();
             self.mark_profile_dirty();
             ui.close_menu();
         }
-        if ui.add(egui::Button::new("Раскрыть столбцы…").frame(false)).clicked() {
+        if ui
+            .add(egui::Button::new("Раскрыть столбцы…").frame(false))
+            .clicked()
+        {
             self.grid.show_columns = true;
             ui.close_menu();
         }
@@ -643,7 +638,9 @@ impl ExeditorApp {
                     let mut extra = self.extra_columns;
                     if ui
                         .checkbox(&mut extra, "Показывать дополнительные столбцы")
-                        .on_hover_text("Показывать столбцы сверх заголовка, если в строках больше полей")
+                        .on_hover_text(
+                            "Показывать столбцы сверх заголовка, если в строках больше полей",
+                        )
                         .changed()
                     {
                         extra_changed = Some(extra);
@@ -666,15 +663,12 @@ impl ExeditorApp {
                     |ui, range| {
                         for id in range {
                             let mut visible = !self.grid.columns[id].hidden;
-                            let extra_tag = if self
-                                .grid
-                                .max_visible_cols
-                                .is_some_and(|cap| id >= cap)
-                            {
-                                " (доп.)"
-                            } else {
-                                ""
-                            };
+                            let extra_tag =
+                                if self.grid.max_visible_cols.is_some_and(|cap| id >= cap) {
+                                    " (доп.)"
+                                } else {
+                                    ""
+                                };
                             let label = format!(
                                 "{} · {}{extra_tag}",
                                 id + 1,

@@ -215,8 +215,12 @@ impl ExeditorApp {
             .stats
             .record_sort_origin(order.origin(), order.on_ssd(), order.has_pages());
         let dur_s = super::stats::fmt_duration_sec(elapsed);
-        self.stats
-            .record(super::stats::OpKind::Sort, elapsed, Some(count), note.clone());
+        self.stats.record(
+            super::stats::OpKind::Sort,
+            elapsed,
+            Some(count),
+            note.clone(),
+        );
         self.notice = format!("Сортировка завершена ({note}) за {dur_s}");
         if applied.reset {
             self.page_start = 0;
@@ -322,15 +326,25 @@ impl ExeditorApp {
                             let mut number = key.column + 1;
                             ui.add(egui::DragValue::new(&mut number).range(1..=MAX_FIELDS));
                             key.column = number - 1;
-                            if multiple && ui.small_button("×").on_hover_text("Убрать правило").clicked() {
+                            if multiple
+                                && ui
+                                    .small_button("×")
+                                    .on_hover_text("Убрать правило")
+                                    .clicked()
+                            {
                                 remove = Some(i);
                             }
                         });
-                        if let Some(name) = self.headings.get(key.column).filter(|s| !s.is_empty()) {
+                        if let Some(name) = self.headings.get(key.column).filter(|s| !s.is_empty())
+                        {
                             ui.label(RichText::new(name).small().color(MUTED));
                         }
                         ui.horizontal_wrapped(|ui| {
-                            ui.selectable_value(&mut key.direction, Direction::Asc, "По возрастанию");
+                            ui.selectable_value(
+                                &mut key.direction,
+                                Direction::Asc,
+                                "По возрастанию",
+                            );
                             ui.selectable_value(&mut key.direction, Direction::Desc, "По убыванию");
                         });
                         ui.horizontal_wrapped(|ui| {
@@ -355,7 +369,8 @@ impl ExeditorApp {
         if let Some(i) = remove {
             self.sort.keys.remove(i);
         }
-        if self.sort.keys.len() < MAX_KEYS && ui.button("+ Добавить столбец").clicked() {
+        if self.sort.keys.len() < MAX_KEYS && ui.button("+ Добавить столбец").clicked()
+        {
             let column = (0..MAX_FIELDS)
                 .find(|&col| self.sort.keys.iter().all(|k| k.column != col))
                 .unwrap_or(0);
@@ -426,8 +441,7 @@ impl ExeditorApp {
                         Comparison::Number => " числ.,",
                         Comparison::Length => " дл.,",
                     };
-                    format!("{} ({mode} {dir})", key.column + 1)
-                        .replace("( ", "(")
+                    format!("{} ({mode} {dir})", key.column + 1).replace("( ", "(")
                 })
                 .collect::<Vec<_>>()
                 .join(", ");
@@ -478,7 +492,7 @@ mod tests {
         let mut app = ExeditorApp::new(&eframe::CreationContext::_new_kittest(ctx.clone()), None);
         app.mode = IoMode::Fast;
         app.header = false;
-        app.request_open(Some(path), &ctx);
+        app.open_now(Some(path), &ctx);
         idle(&mut app, &ctx);
         app.applied_expression = Some(
             CompiledFilter::compile(vec![vec![Condition {

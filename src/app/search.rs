@@ -128,11 +128,92 @@ impl ExeditorApp {
 
     pub(super) fn search_bar(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
         let enabled = self.can_query();
-        ui.add_sized([52.0, 22.0], egui::Label::new("Поиск"))
-            .on_hover_text(
-                "«Найти» переходит к совпадениям, оставляя все строки видимыми.\n«Фильтр» скрывает неподходящие строки.",
-            );
         let has_matches = self.search_state.is_some() && !self.filter && self.sort.view().is_none();
+        let tip = "«Найти» переходит к совпадениям, оставляя все строки видимыми.\n«Фильтр» скрывает неподходящие строки.";
+        if ui.available_width() < 760.0 {
+            ui.vertical(|ui| {
+                ui.spacing_mut().item_spacing.y = 3.0;
+                ui.horizontal(|ui| {
+                    ui.add_sized([52.0, 22.0], egui::Label::new("Поиск"))
+                        .on_hover_text(tip);
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        let (next_resp, next_rect, next_fg) = super::theme::icon_button_rect(
+                            ui,
+                            egui::vec2(26.0, 23.0),
+                            enabled && has_matches,
+                            false,
+                        );
+                        super::theme::draw_triangle_v(
+                            ui.painter(),
+                            next_rect.center(),
+                            4.5,
+                            false,
+                            next_fg,
+                        );
+                        if next_resp
+                            .on_hover_text("Следующее совпадение (F3)")
+                            .clicked()
+                        {
+                            self.jump_match(JumpDir::Next, ctx);
+                        }
+                        let (prev_resp, prev_rect, prev_fg) = super::theme::icon_button_rect(
+                            ui,
+                            egui::vec2(26.0, 23.0),
+                            enabled && has_matches,
+                            false,
+                        );
+                        super::theme::draw_triangle_v(
+                            ui.painter(),
+                            prev_rect.center(),
+                            4.5,
+                            true,
+                            prev_fg,
+                        );
+                        if prev_resp
+                            .on_hover_text("Предыдущее совпадение (Shift+F3)")
+                            .clicked()
+                        {
+                            self.jump_match(JumpDir::Prev, ctx);
+                        }
+                        let find_clicked = ui
+                            .add_enabled(enabled, egui::Button::new("Найти"))
+                            .on_hover_text("Перейти к совпадению, сохраняя все строки видимыми")
+                            .clicked();
+                        let input_w = ui.available_width().max(60.0);
+                        let input = ui
+                            .allocate_ui_with_layout(
+                                egui::vec2(input_w, 24.0),
+                                egui::Layout::left_to_right(egui::Align::Center),
+                                |ui| {
+                                    ui.add(
+                                        egui::TextEdit::singleline(&mut self.quick.text)
+                                            .id(egui::Id::new("search_field"))
+                                            .hint_text("Найти текст…   Ctrl+F")
+                                            .char_limit(MAX_VALUE_BYTES)
+                                            .desired_width(input_w),
+                                    )
+                                },
+                            )
+                            .inner;
+                        if std::mem::take(&mut self.quick.focus) {
+                            input.request_focus();
+                        }
+                        let enter =
+                            input.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                        if find_clicked || (enabled && enter) {
+                            self.quick_query(false, ctx);
+                        }
+                    });
+                });
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = egui::vec2(4.0, 2.0);
+                    self.search_scope_and_actions(ui, enabled, ctx);
+                });
+            });
+            return;
+        }
+        ui.add_sized([52.0, 22.0], egui::Label::new("Поиск"))
+            .on_hover_text(tip);
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             if ui
                 .button("Составной фильтр…")
@@ -272,6 +353,87 @@ impl ExeditorApp {
                 self.quick_query(false, ctx);
             }
         });
+    }
+
+    fn search_scope_and_actions(&mut self, ui: &mut egui::Ui, enabled: bool, ctx: &egui::Context) {
+        if let Some(col) = self.grid.selected_col {
+            let name = self.column_name(col);
+            if ui
+                .add(
+                    egui::Button::new(
+                        RichText::new(format!("Столбец: {}  ×", super::theme::short(&name, 12)))
+                            .color(super::theme::LINK_TEXT),
+                    )
+                    .fill(super::theme::ACTIVE_BG)
+                    .stroke((1.0, super::theme::ACTIVE_BORDER)),
+                )
+                .on_hover_text(format!(
+                    "{name}\nПоиск и фильтр только в этом столбце. Нажмите или Esc — весь файл."
+                ))
+                .clicked()
+            {
+                self.grid.selected_col = None;
+            }
+        } else {
+            ui.label(
+                RichText::new(if self.document.sql.is_some() {
+                    "Вся таблица"
+                } else {
+                    "Весь файл"
+                })
+                .small()
+                .color(super::theme::MUTED),
+            )
+            .on_hover_text("Выделите заголовок столбца, чтобы искать только в нём");
+        }
+        self.quick.flags(ui);
+        let selected = self.grid.selected_col.is_some();
+        let mut record_mode = self.quick.record && !selected;
+        if ui
+            .add_enabled(
+                !selected,
+                egui::Button::new("Вся запись").selected(record_mode),
+            )
+            .on_hover_text(
+                "Искать по всей сырой строке вместе с разделителями и кавычками (работает, когда не выбран столбец)",
+            )
+            .clicked()
+        {
+            record_mode = !record_mode;
+            self.quick.record = record_mode;
+        }
+        let filter_btn = if self.filter {
+            egui::Button::new(RichText::new("Фильтр").strong().color(egui::Color32::WHITE))
+                .fill(super::theme::ACCENT)
+                .stroke((1.0, super::theme::ACTIVE_BORDER))
+        } else {
+            egui::Button::new(RichText::new("Фильтр").color(super::theme::TEXT))
+                .fill(super::theme::SURFACE)
+                .stroke((1.0, super::theme::BORDER))
+        };
+        if ui
+            .add_enabled(enabled, filter_btn)
+            .on_hover_text("Скрыть неподходящие строки и показать только совпадения")
+            .clicked()
+        {
+            self.quick_query(true, ctx);
+        }
+        if ui
+            .add_enabled(enabled, egui::Button::new("Сброс"))
+            .on_hover_text("Сбросить поиск и фильтр (показать все строки)")
+            .clicked()
+        {
+            self.quick = QuickSearch::default();
+            self.grid.selected_col = None;
+            self.clear_search(ctx);
+        }
+        if ui
+            .button("Составной фильтр…")
+            .on_hover_text("Несколько условий по столбцам через И / ИЛИ")
+            .clicked()
+        {
+            self.panels.conditions = true;
+        }
     }
 
     /// Find highlights the original bitmap even in a sorted view. In source

@@ -358,9 +358,7 @@ impl ExeditorApp {
         );
         let _ = writeln!(out, "\nЖурнал операций ({}):", self.stats.log.len());
         for entry in &self.stats.log {
-            let rows_s = entry
-                .rows
-                .map_or_else(|| "-".into(), number);
+            let rows_s = entry.rows.map_or_else(|| "-".into(), number);
             let _ = writeln!(
                 out,
                 "  {} | {} | {} | {}",
@@ -382,8 +380,8 @@ impl ExeditorApp {
         let mut clear = false;
         egui::Window::new("Статистика")
             .open(&mut open)
-            .default_width(540.0)
-            .default_height(460.0)
+            .default_width(580.0)
+            .default_height(560.0)
             .resizable(true)
             .collapsible(true)
             .show(ctx, |ui| {

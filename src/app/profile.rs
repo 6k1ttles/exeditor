@@ -167,8 +167,12 @@ fn profile_path() -> Option<PathBuf> {
         std::env::var_os("XDG_CONFIG_HOME")
             .map(|p| PathBuf::from(p).join("exeditor").join("profile.txt"))
             .or_else(|| {
-                std::env::var_os("HOME")
-                    .map(|p| PathBuf::from(p).join(".config").join("exeditor").join("profile.txt"))
+                std::env::var_os("HOME").map(|p| {
+                    PathBuf::from(p)
+                        .join(".config")
+                        .join("exeditor")
+                        .join("profile.txt")
+                })
             })
     }
 }
@@ -188,7 +192,7 @@ fn hex_decode(hex: &str) -> Option<String> {
     }
     let bytes = hex.as_bytes();
     let mut out = Vec::with_capacity(bytes.len() / 2);
-    for chunk in bytes.chunks_exact(2) {
+    for chunk in bytes.as_chunks::<2>().0 {
         let hi = hex_nibble(chunk[0])?;
         let lo = hex_nibble(chunk[1])?;
         out.push((hi << 4) | lo);
@@ -538,5 +542,59 @@ impl UserProfile {
         self.ssd = ssd;
         self.ssd_file_quota_mib = file_mib;
         self.ssd_total_quota_mib = total_mib;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn profile_round_trips_global_defaults_and_recents() {
+        let mut profile = UserProfile {
+            hdd: r"D:\cache".into(),
+            ssd: r"E:\hot".into(),
+            ssd_file_quota_mib: 512,
+            ssd_total_quota_mib: 4096,
+            io_mode: IoMode::Fast,
+            default_delimiter: b';',
+            default_encoding: Encoding::Windows1251,
+            default_dialect: CsvDialect::Literal,
+            default_header: false,
+            default_preview_limit: 250,
+            skip_import_for_known: true,
+            show_cell_bar: false,
+            row_density: RowDensity::Compact,
+            recents: Vec::new(),
+        };
+        let mut recent = RecentFile::new(PathBuf::from("data/sample.csv"));
+        recent.dialect = CsvDialect::Literal;
+        recent.encoding = Encoding::Windows1251;
+        recent.columns.insert(
+            0,
+            ColumnPrefs {
+                width: 240.5,
+                align: Align::Max,
+                hidden: true,
+            },
+        );
+        profile.recents.push(recent);
+        let parsed = UserProfile::parse(&profile.serialize());
+        assert_eq!(parsed.hdd, profile.hdd);
+        assert_eq!(parsed.ssd, profile.ssd);
+        assert_eq!(parsed.ssd_file_quota_mib, 512);
+        assert_eq!(parsed.ssd_total_quota_mib, 4096);
+        assert_eq!(parsed.io_mode, IoMode::Fast);
+        assert_eq!(parsed.default_delimiter, b';');
+        assert_eq!(parsed.default_encoding, Encoding::Windows1251);
+        assert_eq!(parsed.default_dialect, CsvDialect::Literal);
+        assert!(!parsed.default_header);
+        assert_eq!(parsed.default_preview_limit, 250);
+        assert!(parsed.skip_import_for_known);
+        assert!(!parsed.show_cell_bar);
+        assert_eq!(parsed.row_density, RowDensity::Compact);
+        assert_eq!(parsed.recents.len(), 1);
+        assert!(parsed.recents[0].columns[&0].hidden);
+        assert_eq!(parsed.recents[0].columns[&0].align, Align::Max);
     }
 }

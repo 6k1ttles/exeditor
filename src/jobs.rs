@@ -48,6 +48,7 @@ pub struct JobControl {
     cancelled: AtomicBool,
     paused: AtomicBool,
     mode: AtomicU8,
+    interactive: AtomicBool,
     clock: Mutex<Instant>,
     #[cfg(test)]
     after_block_parse: Option<Box<dyn Fn(u64) + Send + Sync>>,
@@ -59,10 +60,17 @@ impl JobControl {
             cancelled: AtomicBool::new(false),
             paused: AtomicBool::new(false),
             mode: AtomicU8::new(mode as u8),
+            interactive: AtomicBool::new(false),
             clock: Mutex::new(Instant::now()),
             #[cfg(test)]
             after_block_parse: None,
         }
+    }
+
+    /// Interactive user searches skip the 40 MiB/s Balanced sleep cap while
+    /// preserving Quiet (8 MiB/s), pause, and cancellation.
+    pub fn set_interactive(&self, interactive: bool) {
+        self.interactive.store(interactive, Ordering::Relaxed);
     }
 
     pub fn cancel(&self) {
@@ -89,11 +97,22 @@ impl JobControl {
     /// Zero-byte calls are cheap cancellation checks unless paused.
     pub fn checkpoint(&self, bytes: usize) -> Result<()> {
         let mut mode = self.mode.load(Ordering::Relaxed);
+        let interactive = self.interactive.load(Ordering::Relaxed);
+        let effective = |m| {
+            if interactive && m == IoMode::Balanced as u8 {
+                IoMode::Fast as u8
+            } else {
+                m
+            }
+        };
+        if bytes == 0 && !self.is_cancelled() && !self.is_paused() {
+            return Ok(());
+        }
         let mut deadline = {
             let mut last = self.clock.lock().unwrap_or_else(|e| e.into_inner());
             let now = Instant::now();
             let elapsed = now.saturating_duration_since(*last);
-            let required = duration_for(bytes, mode);
+            let required = duration_for(bytes, effective(mode));
             // Never accumulate idle-time credits: a resumed job must not burst at full speed.
             let deadline = now + required.saturating_sub(elapsed);
             *last = deadline;
@@ -111,7 +130,7 @@ impl JobControl {
             if current_mode != mode {
                 // Changes take effect promptly even during a long record's throttle wait.
                 mode = current_mode;
-                deadline = Instant::now() + duration_for(bytes, mode);
+                deadline = Instant::now() + duration_for(bytes, effective(mode));
             }
             let now = Instant::now();
             if now >= deadline {

@@ -144,8 +144,7 @@ fn decode_lossy_with_flag(bytes: &[u8], encoding: Encoding) -> (String, bool) {
             Err(_) => (String::from_utf8_lossy(bytes).into_owned(), true),
         },
         Encoding::Windows1251 => {
-            let (cow, had_errors) =
-                encoding_rs::WINDOWS_1251.decode_without_bom_handling(bytes);
+            let (cow, had_errors) = encoding_rs::WINDOWS_1251.decode_without_bom_handling(bytes);
             (cow.into_owned(), had_errors)
         }
     }
@@ -215,8 +214,7 @@ fn push_display_chars(text: &str, out: &mut String) {
     // Cap per-line rendered chars so a single 4 MiB line cannot stall egui layout.
     // ASCII/Latin-1 markers avoid missing-glyph boxes in built-in fonts.
     const MAX_LINE_CHARS: usize = 4096;
-    let mut count = out.chars().count();
-    for ch in text.chars() {
+    for (count, ch) in (out.chars().count()..).zip(text.chars()) {
         if count >= MAX_LINE_CHARS {
             out.push_str("...");
             return;
@@ -228,7 +226,6 @@ fn push_display_chars(text: &str, out: &mut String) {
             '\n' => out.push_str("LF"),
             c => out.push(c),
         }
-        count += 1;
     }
 }
 
@@ -249,11 +246,13 @@ fn scan_sql_tables(bytes: &[u8], encoding: Encoding) -> Vec<String> {
                 b' ' | b'\t' | b'\r' | b'\n' => *pos += 1,
                 b'-' if bytes.get(*pos + 1) == Some(&b'-') => {
                     *pos += 2;
-                    *pos += memchr::memchr(b'\n', &bytes[*pos..]).map_or(bytes.len() - *pos, |n| n + 1);
+                    *pos +=
+                        memchr::memchr(b'\n', &bytes[*pos..]).map_or(bytes.len() - *pos, |n| n + 1);
                 }
                 b'#' => {
                     *pos += 1;
-                    *pos += memchr::memchr(b'\n', &bytes[*pos..]).map_or(bytes.len() - *pos, |n| n + 1);
+                    *pos +=
+                        memchr::memchr(b'\n', &bytes[*pos..]).map_or(bytes.len() - *pos, |n| n + 1);
                 }
                 b'/' if bytes.get(*pos + 1) == Some(&b'*') => {
                     *pos += 2;
@@ -530,7 +529,9 @@ pub(super) fn parse_sample(
             anyhow::bail!("Отменено");
         }
         let slice = &bytes[pos..];
-        let (consumed, payload_len, scan_error) = match scan_one_record(slice, pos as u64, &options, eof) {
+        let (consumed, payload_len, scan_error) = match scan_one_record(
+            slice, pos as u64, &options, eof,
+        ) {
             Ok(Some(preview)) => (preview.consumed, preview.payload_len, None),
             Ok(None) => {
                 // Reached end of the 4 MiB preview fragment before record terminator.
@@ -673,4 +674,75 @@ pub(super) fn parse_sample(
     }
 
     Ok(data)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn raw_line_replaces_controls_and_invalid_utf8_without_touching_literal_escapes() {
+        let raw = b"a\x00b\tc\\u0000\r\n\xFF";
+        let (rendered, invalid) = format_raw_line(raw, Encoding::Utf8);
+        assert!(invalid);
+        assert_eq!(rendered, "aNULb»c\\u0000CRLF?");
+        // Source slice stays byte-identical.
+        assert_eq!(raw, b"a\x00b\tc\\u0000\r\n\xFF");
+    }
+
+    #[test]
+    fn sample_loader_caps_bytes_and_parse_distinguishes_preview_limit_from_errors() {
+        let dir = tempfile::tempdir().unwrap();
+        let big = dir.path().join("big.csv");
+        let line = b"a,b\n";
+        let total = MAX_PREVIEW_BYTES + 128 * 1024;
+        std::fs::write(&big, line.repeat(total / line.len())).unwrap();
+        let cancel = AtomicBool::new(false);
+        let sample = SampleBuffer::load(big, &cancel).unwrap();
+        assert_eq!(sample.bytes.len(), MAX_PREVIEW_BYTES);
+        assert!(sample.truncated_by_bytes);
+
+        let data = parse_sample(
+            &sample,
+            ParseRequest {
+                generation: 1,
+                delimiter: b',',
+                encoding: Encoding::Utf8,
+                dialect: CsvDialect::Standard,
+                no_headers: false,
+                row_limit: 100,
+            },
+            &cancel,
+        )
+        .unwrap();
+        assert_eq!(data.rows.len(), 100);
+        assert!(data.truncated_by_rows);
+        assert_eq!(data.total_errors, 0);
+        assert!(data
+            .diagnostics
+            .iter()
+            .any(|d| d.kind == DiagnosticKind::PreviewLimit));
+
+        let sql_path = dir.path().join("dump.sql");
+        std::fs::write(
+            &sql_path,
+            "CREATE TABLE IF NOT EXISTS `users` (id INT);\nINSERT INTO orders VALUES (1);\n",
+        )
+        .unwrap();
+        let sql_sample = SampleBuffer::load(sql_path, &cancel).unwrap();
+        let sql_data = parse_sample(
+            &sql_sample,
+            ParseRequest {
+                generation: 2,
+                delimiter: b',',
+                encoding: Encoding::Utf8,
+                dialect: CsvDialect::Standard,
+                no_headers: false,
+                row_limit: 100,
+            },
+            &cancel,
+        )
+        .unwrap();
+        assert_eq!(sql_data.sql_tables, vec!["users", "orders"]);
+    }
 }

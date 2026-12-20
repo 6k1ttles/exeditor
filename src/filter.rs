@@ -17,7 +17,6 @@ use crate::records::{RecordRef, RecordSource};
 use crate::storage::{CsvDialect, Encoding, Source};
 use anyhow::{ensure, Context, Result};
 use regex::{Regex, RegexBuilder};
-use std::borrow::Cow;
 use std::sync::Arc;
 
 /// Stable sub-group unit shared by postings and exact evaluators.
@@ -87,6 +86,7 @@ pub(crate) struct Predicate {
     case_sensitive: bool,
     pub(crate) operator: Operator,
     needle: String,
+    finder: Option<memchr::memmem::Finder<'static>>,
     regex: Option<Regex>,
     number: Option<Decimal<String>>,
 }
@@ -328,12 +328,16 @@ impl Predicate {
         } else {
             term.value.to_lowercase()
         };
+        let finder = (matches!(term.operator, Operator::Contains | Operator::RecordContains)
+            && !needle.is_empty())
+        .then(|| memchr::memmem::Finder::new(needle.as_bytes()).into_owned());
         Self {
             hint: Hint::new(term.operator, &needle, term.case_sensitive),
             columns: term.columns,
             operator: term.operator,
             case_sensitive: term.case_sensitive,
             needle,
+            finder,
             regex,
             number,
         }
@@ -360,30 +364,40 @@ impl Predicate {
     }
 
     pub(crate) fn test_cell(&self, value: &str) -> bool {
+        let mut scratch = Vec::new();
+        self.test_cell_with(value, &mut scratch)
+    }
+
+    pub(crate) fn test_cell_with(&self, value: &str, scratch: &mut Vec<u8>) -> bool {
         if let Some(regex) = &self.regex {
             return regex.is_match(value);
         }
         if let Some(number) = &self.number {
             return Decimal::parse(value).is_some_and(|v| self.ordered(v.compare(number)));
         }
-        let value = if self.case_sensitive
+        let hay = if self.case_sensitive
             || value
                 .bytes()
                 .all(|c| c.is_ascii() && !c.is_ascii_uppercase())
         {
-            Cow::Borrowed(value)
+            value.as_bytes()
         } else {
-            Cow::Owned(value.to_lowercase())
+            lowercase_into(value, scratch);
+            scratch.as_slice()
         };
+        let needle = self.needle.as_bytes();
         match self.operator {
-            Operator::Contains | Operator::RecordContains => value.contains(self.needle.as_str()),
-            Operator::Equals | Operator::NotEquals => value == self.needle,
-            Operator::StartsWith => value.starts_with(self.needle.as_str()),
-            Operator::EndsWith => value.ends_with(self.needle.as_str()),
+            Operator::Contains | Operator::RecordContains => match &self.finder {
+                Some(finder) => finder.find(hay).is_some(),
+                None => true,
+            },
+            Operator::Equals | Operator::NotEquals => hay == needle,
+            Operator::StartsWith => hay.starts_with(needle),
+            Operator::EndsWith => hay.ends_with(needle),
             Operator::Regex | Operator::RecordRegex => {
                 unreachable!("regex compiled before evaluation")
             }
-            _ => self.ordered(value.as_ref().cmp(self.needle.as_str())),
+            _ => self.ordered(hay.cmp(needle)),
         }
     }
 
@@ -398,8 +412,10 @@ impl Predicate {
     }
 
     fn plain_contains(&self, haystack: &[u8], scratch: &mut Vec<u8>) -> bool {
-        let needle = self.needle.as_bytes();
-        if memchr::memmem::find(haystack, needle).is_some() {
+        let Some(finder) = &self.finder else {
+            return true;
+        };
+        if finder.find(haystack).is_some() {
             return true;
         }
         if self.case_sensitive {
@@ -408,7 +424,80 @@ impl Predicate {
         scratch.clear();
         scratch.extend_from_slice(haystack);
         scratch.make_ascii_lowercase();
-        memchr::memmem::find(scratch, needle).is_some()
+        finder.find(scratch).is_some()
+    }
+}
+
+/// Fast allocation-free lowercasing into `scratch` for ASCII and Russian Cyrillic,
+/// falling back to `char::to_lowercase()` (or `str::to_lowercase()` for Greek Σ)
+/// to preserve 100% Unicode semantics.
+fn lowercase_into(value: &str, scratch: &mut Vec<u8>) {
+    scratch.clear();
+    let bytes = value.as_bytes();
+    if scratch.capacity() < bytes.len() {
+        scratch.reserve(bytes.len());
+    }
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b < 0x80 {
+            scratch.push(if b.is_ascii_uppercase() { b + 32 } else { b });
+            i += 1;
+        } else if b == 0xD0 && i + 1 < bytes.len() {
+            let b2 = bytes[i + 1];
+            match b2 {
+                0x90..=0x9F => {
+                    scratch.push(0xD0);
+                    scratch.push(b2 + 0x20);
+                }
+                0xA0..=0xAF => {
+                    scratch.push(0xD1);
+                    scratch.push(b2 - 0x20);
+                }
+                0x81 => {
+                    scratch.push(0xD1);
+                    scratch.push(0x91);
+                }
+                0xB0..=0xBF => {
+                    scratch.push(0xD0);
+                    scratch.push(b2);
+                }
+                _ => {
+                    lowercase_fallback(value, scratch);
+                    return;
+                }
+            }
+            i += 2;
+        } else if b == 0xD1 && i + 1 < bytes.len() {
+            let b2 = bytes[i + 1];
+            if matches!(b2, 0x80..=0x8F | 0x91) {
+                scratch.push(0xD1);
+                scratch.push(b2);
+                i += 2;
+            } else {
+                lowercase_fallback(value, scratch);
+                return;
+            }
+        } else {
+            lowercase_fallback(value, scratch);
+            return;
+        }
+    }
+}
+
+fn lowercase_fallback(value: &str, scratch: &mut Vec<u8>) {
+    scratch.clear();
+    // Greek capital sigma (U+03A3, UTF-8 0xCE 0xA3) is the only context-sensitive
+    // lowercase mapping in Unicode; fall back to str::to_lowercase only when present.
+    if memchr::memmem::find(value.as_bytes(), &[0xCE, 0xA3]).is_some() {
+        scratch.extend_from_slice(value.to_lowercase().as_bytes());
+        return;
+    }
+    let mut buf = [0u8; 4];
+    for ch in value.chars() {
+        for lc in ch.to_lowercase() {
+            scratch.extend_from_slice(lc.encode_utf8(&mut buf).as_bytes());
+        }
     }
 }
 

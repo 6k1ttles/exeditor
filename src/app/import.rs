@@ -294,7 +294,8 @@ impl ImportSession {
                 Err(mpsc::TryRecvError::Disconnected) => {
                     self.load_rx = None;
                     self.load_cancel = None;
-                    self.load_error = Some("Поток чтения предпросмотра завершился неожиданно".into());
+                    self.load_error =
+                        Some("Поток чтения предпросмотра завершился неожиданно".into());
                 }
                 Err(mpsc::TryRecvError::Empty) => {
                     ctx.request_repaint_after(Duration::from_millis(40));
@@ -687,17 +688,18 @@ impl ImportSession {
         if self.is_sql {
             ui.label(RichText::new("Режим предпросмотра").strong());
             ui.add(
-                egui::Label::new(RichText::new("Исходный текст (SQL-дамп)").small().color(MUTED))
-                    .wrap(),
+                egui::Label::new(
+                    RichText::new("Исходный текст (SQL-дамп)")
+                        .small()
+                        .color(MUTED),
+                )
+                .wrap(),
             );
             ui.add_space(6.0);
             theme::divider(ui);
             ui.add_space(4.0);
             ui.label(RichText::new("Найденные таблицы (предварительно)").strong());
-            let read_size = self
-                .sample
-                .as_ref()
-                .map_or(0, |s| s.bytes.len() as u64);
+            let read_size = self.sample.as_ref().map_or(0, |s| s.bytes.len() as u64);
             ui.add(
                 egui::Label::new(
                     RichText::new(format!(
@@ -754,7 +756,10 @@ impl ImportSession {
                 (b'|', "Вертикальная черта  |"),
             ] {
                 if ui
-                    .radio(self.delimiter == byte && self.custom_delim.is_empty(), title)
+                    .radio(
+                        self.delimiter == byte && self.custom_delim.is_empty(),
+                        title,
+                    )
                     .clicked()
                 {
                     self.delimiter = byte;
@@ -794,9 +799,7 @@ impl ImportSession {
             }
         });
         if let Some(err) = &self.custom_delim_error {
-            ui.add(
-                egui::Label::new(RichText::new(err).small().color(theme::ERROR_TEXT)).wrap(),
-            );
+            ui.add(egui::Label::new(RichText::new(err).small().color(theme::ERROR_TEXT)).wrap());
         }
 
         ui.add_space(6.0);
@@ -817,9 +820,11 @@ impl ImportSession {
         }
         ui.add(
             egui::Label::new(
-                RichText::new("Включите для CSV с одиночными кавычками внутри полей (24\", \"ООО).")
-                    .small()
-                    .color(MUTED),
+                RichText::new(
+                    "Включите для CSV с одиночными кавычками внутри полей (24\", \"ООО).",
+                )
+                .small()
+                .color(MUTED),
             )
             .wrap(),
         );
@@ -1034,7 +1039,11 @@ impl ImportSession {
                                     "Фрагмент: {} · строк: {}{}",
                                     bytes(sample.bytes.len() as u64),
                                     number(data.raw_lines.len() as u64),
-                                    if data.truncated_by_bytes { " (начало файла)" } else { "" }
+                                    if data.truncated_by_bytes {
+                                        " (начало файла)"
+                                    } else {
+                                        ""
+                                    }
                                 ))
                                 .small(),
                             );
@@ -1077,8 +1086,11 @@ impl ImportSession {
                             theme::vsep(ui, 16.0);
                             ui.colored_label(
                                 theme::WARN_TEXT,
-                                RichText::new(format!("Ошибок кодировки: {}", data.encoding_errors))
-                                    .small(),
+                                RichText::new(format!(
+                                    "Ошибок кодировки: {}",
+                                    data.encoding_errors
+                                ))
+                                .small(),
                             );
                             if self.encoding == Encoding::Utf8 {
                                 quick_cp1251 = ui
@@ -1188,7 +1200,10 @@ impl ImportSession {
                     let painter = ui.painter().with_clip_rect(head_rect);
                     painter.rect_filled(head_rect, 0.0, theme::HEAD);
                     painter.text(
-                        egui::pos2(head_rect.left() + PREVIEW_GUTTER * 0.5, head_rect.center().y),
+                        egui::pos2(
+                            head_rect.left() + PREVIEW_GUTTER * 0.5,
+                            head_rect.center().y,
+                        ),
                         egui::Align2::CENTER_CENTER,
                         "Строка",
                         FontId::proportional(12.0),
@@ -1258,11 +1273,7 @@ impl ImportSession {
                                 if idx % 2 == 1 {
                                     p.rect_filled(rect, 0.0, Color32::from_rgb(44, 43, 37));
                                 }
-                                p.hline(
-                                    rect.x_range(),
-                                    rect.bottom(),
-                                    (0.5, theme::GRID_ROW_LINE),
-                                );
+                                p.hline(rect.x_range(), rect.bottom(), (0.5, theme::GRID_ROW_LINE));
                                 p.text(
                                     egui::pos2(rect.left() + PREVIEW_GUTTER - 6.0, rect.center().y),
                                     egui::Align2::RIGHT_CENTER,
@@ -1401,11 +1412,7 @@ impl ImportSession {
                     ))
                     .small()
                     .strong()
-                    .color(if real > 0 {
-                        theme::ERROR_TEXT
-                    } else {
-                        MUTED
-                    }),
+                    .color(if real > 0 { theme::ERROR_TEXT } else { MUTED }),
                 );
                 egui::ScrollArea::vertical()
                     .id_salt("import_diag_scroll")

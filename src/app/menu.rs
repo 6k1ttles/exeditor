@@ -208,7 +208,10 @@ impl ExeditorApp {
             .map(|r| r.path.clone())
             .collect();
         egui::menu::bar(ui, |ui| {
-            ui.menu_button("Файл", |ui| {
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing.x = 2.0;
+                ui.spacing_mut().button_padding.x = 5.0;
+                ui.menu_button("Файл", |ui| {
                 if item(ui, ready, "Открыть…    Ctrl+O") {
                     self.request_open(None, ctx);
                 }
@@ -459,6 +462,7 @@ impl ExeditorApp {
                     self.panels.help = true;
                 }
             });
+            });
         });
     }
 
@@ -527,7 +531,8 @@ impl ExeditorApp {
     }
 
     pub(super) fn shortcuts(&mut self, ctx: &egui::Context) {
-        if self.closing || self.discard.is_some() || self.editor.is_some() || self.import.is_some() {
+        if self.closing || self.discard.is_some() || self.editor.is_some() || self.import.is_some()
+        {
             return;
         }
         let key = |k| ctx.input(|i| i.key_pressed(k));

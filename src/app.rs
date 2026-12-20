@@ -613,7 +613,10 @@ impl ExeditorApp {
             return;
         }
         if self.total_changes() > 0 {
-            self.discard = Some(path.map(DiscardAction::Import).unwrap_or(DiscardAction::Open));
+            self.discard = Some(
+                path.map(DiscardAction::Import)
+                    .unwrap_or(DiscardAction::Open),
+            );
             return;
         }
         match path {
@@ -802,15 +805,11 @@ impl ExeditorApp {
             self.dialect = params.dialect;
             self.header = params.header;
         } else {
-            self.pending_prefs = self
-                .document
-                .sql
-                .as_ref()
-                .map(|sql| PendingOpenPrefs {
-                    hidden_cols: HashSet::new(),
-                    saved_cols: HashMap::new(),
-                    saved_sql_table: Some(sql.table().name().to_owned()),
-                });
+            self.pending_prefs = self.document.sql.as_ref().map(|sql| PendingOpenPrefs {
+                hidden_cols: HashSet::new(),
+                saved_cols: HashMap::new(),
+                saved_sql_table: Some(sql.table().name().to_owned()),
+            });
         }
         self.encoding = params.encoding;
         self.import = None;
@@ -929,6 +928,9 @@ impl ExeditorApp {
             return;
         };
         let control = Arc::new(JobControl::new(self.mode));
+        if matches!(&task, JobTask::Search { .. }) {
+            control.set_interactive(true);
+        }
         let progress = Arc::new(Mutex::new(JobProgress::default()));
         let (label, search) = match &task {
             JobTask::Index { .. } => ("Индексирование", None),
@@ -1115,8 +1117,7 @@ impl ExeditorApp {
                         }
                     }
                     self.sync_extra_columns();
-                    if let (Some(sql), Some(target_name)) =
-                        (&self.document.sql, restore_sql_table)
+                    if let (Some(sql), Some(target_name)) = (&self.document.sql, restore_sql_table)
                     {
                         if let Some(id) = sql
                             .dump
@@ -1312,8 +1313,7 @@ impl ExeditorApp {
             if let Some(error) = &progress.error {
                 if !job.control.is_cancelled() {
                     self.error = Some(error.clone());
-                    self.stats
-                        .record(job_kind, elapsed, None, "ошибка".into());
+                    self.stats.record(job_kind, elapsed, None, "ошибка".into());
                 } else {
                     self.stats
                         .record(job_kind, elapsed, None, "отменено".into());
@@ -1333,7 +1333,7 @@ impl ExeditorApp {
                         )
                     }
                     "Поиск" => {
-                        let (origin, matches) = job
+                        let (origin, matches, total_groups, pruned_groups, trigrams_used) = job
                             .search
                             .as_ref()
                             .map(|s| {
@@ -1343,13 +1343,34 @@ impl ExeditorApp {
                                 (
                                     st.origin,
                                     st.bitmap.count().saturating_sub(u64::from(header_hit)),
+                                    st.total_groups,
+                                    st.pruned_groups,
+                                    st.trigrams_used,
                                 )
                             })
-                            .unwrap_or((exeditor::jobs::SearchOrigin::Source, progress.matches));
-                        let note = self.stats.record_search_origin(origin);
-                        self.stats
-                            .record(job_kind, elapsed, Some(matches), note.into());
-                        let verb = if self.filter { "Фильтр" } else { "Поиск" };
+                            .unwrap_or((
+                                exeditor::jobs::SearchOrigin::Source,
+                                progress.matches,
+                                0,
+                                0,
+                                0,
+                            ));
+                        let base_note = self.stats.record_search_origin(origin);
+                        let note = if total_groups > 0 && (pruned_groups > 0 || trigrams_used > 0) {
+                            if trigrams_used > 0 {
+                                format!("{base_note} (триграммы: {pruned_groups}/{total_groups})")
+                            } else {
+                                format!("{base_note} (Bloom: {pruned_groups}/{total_groups})")
+                            }
+                        } else {
+                            base_note.to_owned()
+                        };
+                        self.stats.record(job_kind, elapsed, Some(matches), note);
+                        let verb = if self.filter {
+                            "Фильтр"
+                        } else {
+                            "Поиск"
+                        };
                         format!("{verb} завершён: {} совпадений за {dur_s}", number(matches))
                     }
                     sort::LABEL => format!("Сортировка завершена за {dur_s}."),
@@ -1369,7 +1390,9 @@ impl ExeditorApp {
                                 self.stats.cache_hits += 1;
                                 (
                                     "из rows.nav (хеш)",
-                                    format!("Карта строк проверена по содержимому файла за {dur_s}."),
+                                    format!(
+                                        "Карта строк проверена по содержимому файла за {dur_s}."
+                                    ),
                                 )
                             }
                             NavigationStatus::Unavailable => {
@@ -1944,7 +1967,7 @@ mod tests {
         let ctx = egui::Context::default();
         let cc = eframe::CreationContext::_new_kittest(ctx.clone());
         let mut app = ExeditorApp::new(&cc, None);
-        app.request_open(Some(path.clone()), &ctx);
+        app.open_now(Some(path.clone()), &ctx);
         poll_until_idle(&mut app, &ctx);
         assert!(app.error.is_none(), "{:?}", app.error);
         assert_eq!(app.headings, ["key", "av"]);
@@ -1985,6 +2008,7 @@ mod tests {
             progress: Arc::default(),
             search: Some(stale_state.clone()),
             label: "Поиск",
+            started: Instant::now(),
             user_paused: true,
         });
         app.switch_table(1, &ctx);
@@ -2077,7 +2101,7 @@ mod tests {
         let mut app = ExeditorApp::new(&eframe::CreationContext::_new_kittest(ctx.clone()), None);
         app.mode = IoMode::Fast;
         app.header = false;
-        app.request_open(Some(path), &ctx);
+        app.open_now(Some(path), &ctx);
         poll_until_idle(&mut app, &ctx);
         app.pending_filter = Some(stage4_text(Operator::Equals, "keep"));
         app.prepare_search(&ctx);
@@ -2139,7 +2163,7 @@ mod tests {
         .unwrap();
         let ctx = egui::Context::default();
         let mut app = ExeditorApp::new(&eframe::CreationContext::_new_kittest(ctx.clone()), None);
-        app.request_open(Some(path), &ctx);
+        app.open_now(Some(path), &ctx);
         poll_until_idle(&mut app, &ctx);
         let plan = CompiledFilter::compile(stage4_text(Operator::Regex, "^keep$")).unwrap();
         app.applied_expression = Some(plan.clone());
@@ -2161,6 +2185,7 @@ mod tests {
             progress: Arc::default(),
             search: Some(state.clone()),
             label: "Поиск",
+            started: Instant::now(),
             user_paused: true,
         });
         assert!(!app.filter);
@@ -2227,7 +2252,7 @@ mod tests {
         .unwrap();
         let ctx = egui::Context::default();
         let mut app = ExeditorApp::new(&eframe::CreationContext::_new_kittest(ctx.clone()), None);
-        app.request_open(Some(path), &ctx);
+        app.open_now(Some(path), &ctx);
         poll_until_idle(&mut app, &ctx);
         let stale = Arc::<Mutex<SearchState>>::default();
         let control = Arc::new(JobControl::new(IoMode::Fast));
@@ -2258,6 +2283,7 @@ mod tests {
             progress: Arc::default(),
             search: Some(stale.clone()),
             label: "Поиск",
+            started: Instant::now(),
             user_paused: true,
         });
         let (send, receiver) = mpsc::sync_channel(1);
@@ -2295,7 +2321,7 @@ mod tests {
         let mut app = ExeditorApp::new(&eframe::CreationContext::_new_kittest(ctx.clone()), None);
         app.header = false;
         app.mode = IoMode::Fast;
-        app.request_open(Some(path), &ctx);
+        app.open_now(Some(path), &ctx);
         poll_until_idle(&mut app, &ctx);
         app.applied_expression = Some(
             CompiledFilter::compile(vec![vec![Condition {
@@ -2357,7 +2383,7 @@ mod tests {
         app.header = false;
         app.encoding = encoding;
         app.mode = IoMode::Fast;
-        app.request_open(Some(path), &ctx);
+        app.open_now(Some(path), &ctx);
         poll_until_idle(&mut app, &ctx);
         assert!(app.error.is_none(), "{:?}", app.error);
         (ctx, app)
@@ -2467,6 +2493,7 @@ mod tests {
             progress: Arc::default(),
             search: Some(old.clone()),
             label: "Поиск",
+            started: Instant::now(),
             user_paused: true,
         });
         stage7_click_grid(&mut app, &ctx, egui::pos2(315.0, 12.0));
@@ -2741,7 +2768,7 @@ mod tests {
         poll_until_idle(&mut app, &ctx);
         assert_eq!(stage7_hits(&app), [0, 2]);
         assert_eq!(app.grid.selected_col, Some(0));
-        let _ = stage7_click_label(&ctx, "Стлб: Столбец 1  ×", |ctx| {
+        let _ = stage7_click_label(&ctx, "Столбец: Столбец 1  ×", |ctx| {
             stage7_search_bar(&mut app, ctx)
         });
         assert_eq!(app.grid.selected_col, None);
@@ -2749,7 +2776,9 @@ mod tests {
         let _ = stage7_click_label(&ctx, "Сброс", |ctx| stage7_search_bar(&mut app, ctx));
         assert!(app.search_state.is_none());
         assert!(!app.filter);
-        let _ = stage7_click_label(&ctx, "Ячейка", |ctx| stage7_search_bar(&mut app, ctx));
+        let _ = stage7_click_label(&ctx, "Вся запись", |ctx| {
+            stage7_search_bar(&mut app, ctx)
+        });
         app.quick.text = "привет,y".into();
         let _ = stage7_click_label(&ctx, "Фильтр", |ctx| stage7_search_bar(&mut app, ctx));
         poll_until_idle(&mut app, &ctx);
@@ -2793,7 +2822,7 @@ mod tests {
         assert_eq!(page.rows[0].cells[last], "v4095");
         assert_eq!(page.rows[1].column_count, 2);
         assert!(page.rows[1].cells.is_empty());
-        drag(&mut app, egui::pos2(918.0, 612.0), egui::pos2(106.0, 612.0));
+        drag(&mut app, egui::pos2(918.0, 612.0), egui::pos2(72.0, 612.0));
         assert_eq!(app.grid.x, 0.0);
         let page = app.page.as_ref().unwrap();
         assert_eq!(page.columns[0], 0);
@@ -2900,7 +2929,16 @@ mod tests {
             ] {
                 assert!(
                     stage7_text_position(&frame.shapes, label).is_some(),
-                    "missing {label} at {scale}"
+                    "missing {label} at {scale}; painted: {:?}",
+                    frame
+                        .shapes
+                        .iter()
+                        .filter_map(|s| if let egui::Shape::Text(t) = &s.shape {
+                            Some((t.galley.text(), t.pos, s.clip_rect))
+                        } else {
+                            None
+                        })
+                        .collect::<Vec<_>>()
                 );
             }
         }
@@ -2942,8 +2980,8 @@ mod tests {
         app.grid.columns[0].hidden = true;
         app.grid.rebuild();
         let header = egui::pos2(315.0, 12.0);
-        let border = egui::pos2(454.0, 12.0);
-        let grown = egui::pos2(495.0, 12.0);
+        let border = egui::pos2(420.0, 12.0);
+        let grown = egui::pos2(461.0, 12.0);
         stage7_grid(&mut app, &ctx, Vec::new());
         let page_before = app.page.as_ref().unwrap().rows.as_ptr();
         stage7_grid(
@@ -2962,13 +3000,15 @@ mod tests {
         assert!(app.foreground.is_none());
         assert_eq!(app.page.as_ref().unwrap().rows.as_ptr(), page_before);
         stage7_popup(&mut app, &ctx, header);
-        let _ = stage7_click_label(&ctx, "По правому краю", |ctx| {
-            stage7_grid_panel(&mut app, ctx)
-        });
+        let _ = stage7_click_label(
+            &ctx,
+            "Выровнять по правому краю",
+            |ctx| stage7_grid_panel(&mut app, ctx),
+        );
         assert_eq!(app.grid.columns[2].align, egui::Align::Max);
         assert_eq!(app.grid.columns[1].align, egui::Align::Min);
         stage7_popup(&mut app, &ctx, header);
-        let _ = stage7_click_label(&ctx, "Сбросить ширину", |ctx| {
+        let _ = stage7_click_label(&ctx, "Сбросить ширину столбца", |ctx| {
             stage7_grid_panel(&mut app, ctx)
         });
         assert_eq!(app.grid.columns[2].width, columns::DEFAULT_WIDTH);
@@ -2978,7 +3018,11 @@ mod tests {
         let _ = stage7_click_label(&ctx, "Сортировка", |ctx| {
             stage7_grid_panel(&mut app, ctx)
         });
-        let _ = stage7_click_label(&ctx, "0→9", |ctx| stage7_grid_panel(&mut app, ctx));
+        let _ = stage7_click_label(
+            &ctx,
+            "от меньшего к большему  (0-9)",
+            |ctx| stage7_grid_panel(&mut app, ctx),
+        );
         poll_until_idle(&mut app, &ctx);
         assert_eq!(app.sort.view().unwrap().order().spec().keys[0].column, 2);
         let rows: Vec<_> = app
@@ -2995,10 +3039,10 @@ mod tests {
         stage7_popup(&mut app, &ctx, header);
         let _ = stage7_click_label(
             &ctx,
-            "Быстрый фильтр по столбцу",
+            "Быстрый фильтр по столбцу…",
             |ctx| stage7_grid_panel(&mut app, ctx),
         );
-        let _ = stage7_click_label(&ctx, "Применить", |ctx| {
+        let _ = stage7_click_label(&ctx, "Применить фильтр", |ctx| {
             stage7_grid_panel(&mut app, ctx)
         });
         poll_until_idle(&mut app, &ctx);
@@ -3034,7 +3078,7 @@ mod tests {
         let mut app = ExeditorApp::new(&eframe::CreationContext::_new_kittest(ctx.clone()), None);
         app.header = true;
         app.encoding = Encoding::Windows1251;
-        app.request_open(Some(path), &ctx);
+        app.open_now(Some(path), &ctx);
         poll_until_idle(&mut app, &ctx);
         assert!(app.document.header, "{:?}", app.error);
         stage7_click_grid(&mut app, &ctx, egui::pos2(150.0, 37.0));
@@ -3045,11 +3089,9 @@ mod tests {
         assert_eq!(app.cell.chars, Some(4));
         let pos = egui::pos2(150.0, 12.0);
         stage7_popup(&mut app, &ctx, pos);
-        let out = stage7_click_label(
-            &ctx,
-            "Копировать текущую ячейку",
-            |ctx| stage7_grid_panel(&mut app, ctx),
-        );
+        let out = stage7_click_label(&ctx, "Копировать ячейку", |ctx| {
+            stage7_grid_panel(&mut app, ctx)
+        });
         assert_eq!(copied(&out), Some("я\r\nё"));
         stage7_popup(&mut app, &ctx, pos);
         let _ = stage7_click_label(&ctx, "Копировать имя столбца", |ctx| {
@@ -3132,6 +3174,7 @@ mod tests {
             progress: Arc::default(),
             search: None,
             label: "Поиск",
+            started: Instant::now(),
             user_paused: false,
         });
         let _ = stage7_click_label(&ctx, "Пауза", |ctx| app.status_bar(ctx));
@@ -3146,5 +3189,181 @@ mod tests {
         poll_until_idle(&mut app, &ctx);
         assert!(app.background.is_none());
         assert!(app.error.is_none(), "{:?}", app.error);
+    }
+
+    #[test]
+    fn screen1_avoids_source_and_cache_until_open_and_keeps_buttons_visible() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("preview.csv");
+        std::fs::write(&path, b"a,b\n1,hello\n2,\"broken\n").unwrap();
+        let ctx = egui::Context::default();
+        let mut app = ExeditorApp::new(&eframe::CreationContext::_new_kittest(ctx.clone()), None);
+        app.profile.skip_import_for_known = false;
+        app.request_open(Some(path.clone()), &ctx);
+        assert!(app.import.is_some());
+        assert!(app.document.source.is_none());
+        assert!(!dir.path().join(".exeditor").exists());
+        let frame = stage7_frame(&ctx, Vec::new(), egui::Modifiers::NONE, |ctx| {
+            if let Some(import) = &mut app.import {
+                import.poll(ctx);
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    let _ = import.show(ui, ctx);
+                });
+            }
+        });
+        assert!(stage7_text_position(&frame.shapes, "Отмена").is_some());
+        assert!(stage7_text_position(&frame.shapes, "Открыть").is_some());
+    }
+
+    #[test]
+    fn stage8_ui_copy_inline_edit_switch_sort_toggle_filter_style_stats_and_settings() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("ux.csv");
+        std::fs::write(&path, b"name,val\nalpha,10\nbeta,20\n").unwrap();
+        let ctx = egui::Context::default();
+        let mut app = ExeditorApp::new(&eframe::CreationContext::_new_kittest(ctx.clone()), None);
+        app.header = true;
+        app.mode = IoMode::Fast;
+        app.open_now(Some(path), &ctx);
+        poll_until_idle(&mut app, &ctx);
+        stage7_grid(&mut app, &ctx, Vec::new());
+
+        // Select cell (row 1, col 0 -> "alpha") and press Ctrl+C outside input.
+        stage7_click_grid(&mut app, &ctx, egui::pos2(120.0, 35.0));
+        assert_eq!(app.cell_value(), Some("alpha"));
+        let copied = stage7_frame(
+            &ctx,
+            vec![egui::Event::Copy],
+            egui::Modifiers::COMMAND,
+            |ctx| app.shortcuts(ctx),
+        );
+        assert!(copied
+            .platform_output
+            .commands
+            .iter()
+            .any(|c| matches!(c, egui::OutputCommand::CopyText(s) if s == "alpha")));
+        assert_eq!(app.notice, "Скопировано");
+
+        // F2 opens inline edit directly in grid; Escape cancels and clears focus.
+        stage7_key(&mut app, &ctx, egui::Key::F2, egui::Modifiers::NONE);
+        assert!(app.editor.is_some() && app.cell.inline);
+        let _ = stage7_frame(&ctx, Vec::new(), egui::Modifiers::NONE, |ctx| {
+            stage7_grid_panel(&mut app, ctx);
+            app.editor_dialog(ctx);
+        });
+        let _ = stage7_frame(
+            &ctx,
+            vec![egui::Event::Key {
+                key: egui::Key::Escape,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+            egui::Modifiers::NONE,
+            |ctx| app.editor_dialog(ctx),
+        );
+        assert!(app.editor.is_none() && !app.cell.inline);
+
+        // Unchanged edit switches immediately on click to another cell.
+        stage7_key(&mut app, &ctx, egui::Key::F2, egui::Modifiers::NONE);
+        assert!(app.editor.is_some());
+        stage7_click_grid(&mut app, &ctx, egui::pos2(300.0, 35.0));
+        assert!(app.editor.is_none());
+        assert_eq!(app.cell_value(), Some("10"));
+
+        // Dirty edit commits and switches on click to another cell.
+        stage7_key(&mut app, &ctx, egui::Key::F2, egui::Modifiers::NONE);
+        app.editor.as_mut().unwrap().value = "99".into();
+        stage7_click_grid(&mut app, &ctx, egui::pos2(120.0, 57.0));
+        let _ = stage7_frame(&ctx, Vec::new(), egui::Modifiers::NONE, |ctx| {
+            app.editor_dialog(ctx);
+        });
+        poll_until_idle(&mut app, &ctx);
+        assert_eq!(app.delta.get(1, 1), Some("99"));
+        assert_eq!(app.cell_value(), Some("beta"));
+
+        // Live dialect switch with unsaved DeltaBuffer opens confirmation dialog.
+        app.request_reopen_settings(b';', Encoding::Utf8, CsvDialect::Literal, true, &ctx);
+        assert!(matches!(app.discard, Some(DiscardAction::Reopen(_))));
+        app.discard = None;
+
+        // Repeat click on active sort button resets sorting.
+        app.grid.selected_col = Some(1);
+        app.quick_sort(
+            1,
+            exeditor::sort::Comparison::Number,
+            exeditor::sort::Direction::Asc,
+            &ctx,
+        );
+        poll_until_idle(&mut app, &ctx);
+        assert!(app.sort.view().is_some());
+        app.reset_order(&ctx);
+        poll_until_idle(&mut app, &ctx);
+        assert!(app.sort.view().is_none());
+
+        // Filter button fill is neutral when inactive, ACCENT only when active.
+        let filter_fill = |app: &mut ExeditorApp| {
+            let frame = stage7_frame(&ctx, Vec::new(), egui::Modifiers::NONE, |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    ui.horizontal(|ui| app.search_bar(ui, ctx));
+                });
+            });
+            let pos = stage7_text_position(&frame.shapes, "Фильтр").expect("Фильтр visible");
+            frame.shapes.iter().rev().find_map(|s| match &s.shape {
+                egui::Shape::Rect(r) if r.rect.contains(pos) => Some(r.fill),
+                _ => None,
+            })
+        };
+        assert_ne!(filter_fill(&mut app), Some(theme::ACCENT));
+        app.filter = true;
+        assert_eq!(filter_fill(&mut app), Some(theme::ACCENT));
+        app.filter = false;
+
+        // Cell bar & search bar keep right-side buttons visible across 940x620 scales.
+        for scale in [1.0_f32, 1.5, 2.0] {
+            let mut input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(940.0, 620.0) / scale,
+                )),
+                ..Default::default()
+            };
+            input
+                .viewports
+                .get_mut(&egui::ViewportId::ROOT)
+                .unwrap()
+                .native_pixels_per_point = Some(scale);
+            let _ = ctx.run(input.clone(), |ctx| app.top_bar(ctx));
+            let frame = ctx.run(input, |ctx| app.top_bar(ctx));
+            for label in ["Изменить…", "Найти", "Фильтр", "Сброс"] {
+                assert!(
+                    stage7_text_position(&frame.shapes, label).is_some(),
+                    "missing {label} at scale {scale}"
+                );
+            }
+        }
+
+        // Stats and Settings windows render cleanly.
+        app.panels.stats = true;
+        let _ = stage7_frame(&ctx, Vec::new(), egui::Modifiers::NONE, |ctx| {
+            app.stats_window(ctx);
+        });
+        let frame = stage7_frame(&ctx, Vec::new(), egui::Modifiers::NONE, |ctx| {
+            app.stats_window(ctx);
+        });
+        assert!(stage7_text_position(&frame.shapes, "СВОДКА ТЕКУЩЕГО ФАЙЛА").is_some());
+        assert!(stage7_text_position(&frame.shapes, "Скопировать отчёт").is_some());
+        app.panels.stats = false;
+
+        app.settings = true;
+        let _ = stage7_frame(&ctx, Vec::new(), egui::Modifiers::NONE, |ctx| {
+            app.settings_window(ctx);
+        });
+        let frame = stage7_frame(&ctx, Vec::new(), egui::Modifiers::NONE, |ctx| {
+            app.settings_window(ctx);
+        });
+        assert!(stage7_text_position(&frame.shapes, "ПРОИЗВОДИТЕЛЬНОСТЬ И РЕЖИМ ДИСКА").is_some());
+        assert!(stage7_text_position(&frame.shapes, "Обновить размер").is_some());
     }
 }

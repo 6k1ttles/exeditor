@@ -287,7 +287,7 @@ impl ExeditorApp {
                         ui.radio_value(
                             &mut next_mode,
                             IoMode::Balanced,
-                            "Баланс (40 МиБ/с) — умеренная скорость для HDD",
+                            "Баланс (40 МиБ/с для фонового кеша; поиск без задержки)",
                         );
                         ui.radio_value(
                             &mut next_mode,
@@ -309,7 +309,7 @@ impl ExeditorApp {
                         .spacing([14.0, 4.0])
                         .show(ui, |ui| {
                             ui.label(RichText::new("Рабочие потоки").color(theme::MUTED));
-                            ui.label("до 8 (авто в сканере CSV; columns.pack — 1 поток)")
+                            ui.label("до 8 (авто в сканере CSV и поиске columns.pack)")
                                 .on_hover_text(
                                     "Задано константой движка MAX_LANES = 8; runtime-переключение пока не поддерживается.",
                                 );
@@ -663,5 +663,26 @@ impl ExeditorApp {
         if !open && self.profile_dirty {
             self.save_active_profile();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn safe_clear_dir_refuses_non_cache_names_and_preserves_source_csv() {
+        let dir = tempfile::tempdir().unwrap();
+        let csv_path = dir.path().join("important.csv");
+        fs::write(&csv_path, b"a,b\n1,2\n").unwrap();
+        let cache_dir = dir.path().join(HDD_LEAF);
+        fs::create_dir_all(cache_dir.join("key")).unwrap();
+        fs::write(cache_dir.join("key").join("rows.nav"), vec![0u8; 64]).unwrap();
+
+        assert!(safe_clear_dir(dir.path(), HDD_LEAF).is_err());
+        assert!(csv_path.exists());
+        assert_eq!(safe_clear_dir(&cache_dir, HDD_LEAF).unwrap(), 64);
+        assert!(!cache_dir.exists());
+        assert!(csv_path.exists());
     }
 }

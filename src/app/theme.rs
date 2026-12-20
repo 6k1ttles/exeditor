@@ -115,11 +115,17 @@ pub(super) fn draw_arrow_right(p: &egui::Painter, c: Pos2, half: f32, color: Col
     let s = Stroke::new(1.4_f32, color);
     p.line_segment([pos2(c.x - half, c.y), pos2(c.x + half, c.y)], s);
     p.line_segment(
-        [pos2(c.x + half * 0.2, c.y - half * 0.7), pos2(c.x + half, c.y)],
+        [
+            pos2(c.x + half * 0.2, c.y - half * 0.7),
+            pos2(c.x + half, c.y),
+        ],
         s,
     );
     p.line_segment(
-        [pos2(c.x + half * 0.2, c.y + half * 0.7), pos2(c.x + half, c.y)],
+        [
+            pos2(c.x + half * 0.2, c.y + half * 0.7),
+            pos2(c.x + half, c.y),
+        ],
         s,
     );
 }
@@ -179,8 +185,14 @@ pub(super) fn draw_check(p: &egui::Painter, c: Pos2, size: f32, color: Color32) 
 /// Crisp cross icon for Reset Sort.
 pub(super) fn draw_cross(p: &egui::Painter, c: Pos2, half: f32, color: Color32) {
     let s = Stroke::new(1.5_f32, color);
-    p.line_segment([pos2(c.x - half, c.y - half), pos2(c.x + half, c.y + half)], s);
-    p.line_segment([pos2(c.x + half, c.y - half), pos2(c.x - half, c.y + half)], s);
+    p.line_segment(
+        [pos2(c.x - half, c.y - half), pos2(c.x + half, c.y + half)],
+        s,
+    );
+    p.line_segment(
+        [pos2(c.x + half, c.y - half), pos2(c.x - half, c.y + half)],
+        s,
+    );
 }
 
 /// Shared background frame for custom vector toolbar icon buttons.
@@ -200,7 +212,11 @@ pub(super) fn icon_button_rect(
     let (fill, stroke, fg) = if !enabled {
         (Color32::TRANSPARENT, Stroke::NONE, Color32::from_gray(102))
     } else if active {
-        (ACTIVE_BG, Stroke::new(1.0_f32, ACTIVE_BORDER), Color32::WHITE)
+        (
+            ACTIVE_BG,
+            Stroke::new(1.0_f32, ACTIVE_BORDER),
+            Color32::WHITE,
+        )
     } else if hovered {
         (
             Color32::from_rgb(68, 74, 84),
@@ -211,8 +227,13 @@ pub(super) fn icon_button_rect(
         (SURFACE, Stroke::new(1.0_f32, BORDER), TEXT)
     };
     if fill != Color32::TRANSPARENT || stroke != Stroke::NONE {
-        ui.painter()
-            .rect(rect, CornerRadius::same(2), fill, stroke, egui::StrokeKind::Inside);
+        ui.painter().rect(
+            rect,
+            CornerRadius::same(2),
+            fill,
+            stroke,
+            egui::StrokeKind::Inside,
+        );
     }
     (resp, rect, fg)
 }

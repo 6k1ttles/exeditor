@@ -30,6 +30,8 @@ impl ExeditorApp {
                     }),
             )
             .show(ctx, |ui| {
+                let max_w = (ctx.screen_rect().width() - 20.0).max(160.0);
+                ui.set_max_width(max_w);
                 ui.spacing_mut().item_spacing.y = 3.0;
                 self.menus(ui, ctx);
                 theme::divider(ui);
@@ -117,22 +119,32 @@ impl ExeditorApp {
                         }
                         theme::vsep(ui, 22.0);
                         let mut next_e = cur_e;
-                        ui.add_enabled_ui(ready, |ui| {
-                            egui::ComboBox::from_id_salt("tb_csv_enc")
-                                .width(110.0)
-                                .selected_text(match cur_e {
-                                    Encoding::Utf8 => "UTF-8",
-                                    Encoding::Windows1251 => "Windows-1251",
-                                })
-                                .show_ui(ui, |ui| {
-                                    ui.selectable_value(&mut next_e, Encoding::Utf8, "UTF-8");
-                                    ui.selectable_value(
-                                        &mut next_e,
-                                        Encoding::Windows1251,
-                                        "Windows-1251",
-                                    );
+                        ui.allocate_ui_with_layout(
+                            egui::vec2(110.0, 23.0),
+                            egui::Layout::left_to_right(egui::Align::Center),
+                            |ui| {
+                                ui.add_enabled_ui(ready, |ui| {
+                                    egui::ComboBox::from_id_salt("tb_csv_enc")
+                                        .width(106.0)
+                                        .selected_text(match cur_e {
+                                            Encoding::Utf8 => "UTF-8",
+                                            Encoding::Windows1251 => "Windows-1251",
+                                        })
+                                        .show_ui(ui, |ui| {
+                                            ui.selectable_value(
+                                                &mut next_e,
+                                                Encoding::Utf8,
+                                                "UTF-8",
+                                            );
+                                            ui.selectable_value(
+                                                &mut next_e,
+                                                Encoding::Windows1251,
+                                                "Windows-1251",
+                                            );
+                                        });
                                 });
-                        });
+                            },
+                        );
                         if next_e != cur_e {
                             switch = Some((cur_d, next_e, cur_q, cur_h));
                         }
@@ -193,6 +205,7 @@ impl ExeditorApp {
                     theme::divider(ui);
                     ui.add_space(2.0);
                     ui.horizontal(|ui| {
+                        ui.set_max_width(max_w);
                         ui.spacing_mut().item_spacing.x = 6.0;
                         self.cell_bar(ui, ctx);
                     });
@@ -201,6 +214,7 @@ impl ExeditorApp {
                 theme::divider(ui);
                 ui.add_space(2.0);
                 ui.horizontal(|ui| {
+                    ui.set_max_width(max_w);
                     ui.spacing_mut().item_spacing.x = 5.0;
                     self.search_bar(ui, ctx);
                 });

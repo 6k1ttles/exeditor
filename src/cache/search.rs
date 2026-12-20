@@ -71,6 +71,10 @@ impl SearchIndex {
         self.summary.as_ref()?.group(i)
     }
 
+    pub fn inverted_count(&self) -> u8 {
+        self.inverted.len() as u8
+    }
+
     /// The very first record query can use search.idx before rows.pack
     /// exists. Keep the parallel source scanner if the first groups show
     /// no pruning benefit, avoiding a serial pass over a saturated Bloom.

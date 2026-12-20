@@ -127,11 +127,29 @@ impl Column {
 
 /// Apply just the selected predicates. Offsets and ordinals are checked before
 /// indexing. Missing cells never call `record`, including for negative tests.
+#[cfg(test)]
 pub(super) fn evaluate(
     block: &[u8],
     rows: usize,
     selected: u32,
     plan: &mut Projection<'_>,
+    checkpoint: impl FnMut() -> Result<()>,
+) -> Result<()> {
+    let mut lz4 = Vec::new();
+    let mut lower = Vec::new();
+    evaluate_with(
+        block, rows, selected, plan, &mut lz4, &mut lower, checkpoint,
+    )
+}
+
+/// Evaluate one verified column block while reusing LZ4 and case-folding scratch buffers.
+pub(super) fn evaluate_with(
+    block: &[u8],
+    rows: usize,
+    selected: u32,
+    plan: &mut Projection<'_>,
+    lz4_scratch: &mut Vec<u8>,
+    lower_scratch: &mut Vec<u8>,
     mut checkpoint: impl FnMut() -> Result<()>,
 ) -> Result<()> {
     let mut input = Input(block);
@@ -171,7 +189,7 @@ pub(super) fn evaluate(
                     checkpoint()?;
                     until_check = pos + 1024;
                 }
-                let bits = plan.evaluate(selected, input.string()?);
+                let bits = plan.evaluate_with(selected, input.string()?, lower_scratch);
                 for i in pos..pos + run {
                     plan.record(id(i), selected, bits);
                 }
@@ -186,7 +204,7 @@ pub(super) fn evaluate(
                 if i % 256 == 0 {
                     checkpoint()?;
                 }
-                dict.push(plan.evaluate(selected, input.string()?));
+                dict.push(plan.evaluate_with(selected, input.string()?, lower_scratch));
             }
             for (i, code) in input.take(2 * count)?.as_chunks::<2>().0.iter().enumerate() {
                 let key = u16::from_le_bytes(*code) as usize;
@@ -198,15 +216,22 @@ pub(super) fn evaluate(
             let ends = input.take(4 * count)?.as_chunks::<4>().0;
             let len = u32::from_le_bytes(ends[count - 1]) as usize;
             ensure!(len <= MAX_TEXT, "Размер распакованного текста");
-            let mut scratch;
             let bytes = if codec == LZ4 {
-                scratch = vec![0; len];
+                lz4_scratch.clear();
+                lz4_scratch.resize(len, 0);
                 let encoded = input.take(input.0.len())?;
-                ensure!(decompress_into(encoded, &mut scratch)? == len, "Длина LZ4");
-                scratch.as_slice()
+                ensure!(decompress_into(encoded, lz4_scratch)? == len, "Длина LZ4");
+                lz4_scratch.as_slice()
             } else {
                 input.take(len)?
             };
+            // Validate UTF-8 once for the whole contiguous column block instead of per cell.
+            let text = std::str::from_utf8(bytes)?;
+            if let Some(finder) = plan.single_positive_contains(selected) {
+                if finder.find(bytes).is_none() {
+                    return input.done();
+                }
+            }
             let mut start = 0;
             for (i, &end) in ends.iter().enumerate() {
                 if i % 1024 == 0 {
@@ -215,8 +240,12 @@ pub(super) fn evaluate(
                 let end = u32::from_le_bytes(end) as usize;
                 ensure!(start <= end && end <= len, "Смещение строки");
                 if plan.possible(id(i)) {
-                    let value = std::str::from_utf8(&bytes[start..end])?;
-                    let bits = plan.evaluate(selected, value);
+                    ensure!(
+                        text.is_char_boundary(start) && text.is_char_boundary(end),
+                        "Граница UTF-8"
+                    );
+                    let value = &text[start..end];
+                    let bits = plan.evaluate_with(selected, value, lower_scratch);
                     plan.record(id(i), selected, bits);
                 }
                 start = end;
