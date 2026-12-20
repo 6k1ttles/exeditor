@@ -1,15 +1,67 @@
 //! Search lifecycle for the active table. The draft, applied predicate and
 //! worker-owned result generation have deliberately separate lifetimes.
 
-use super::{number, page, ExeditorApp, ForegroundResult, JobTask, ACCENT, MUTED, PAGE_ROWS};
+use super::{page, ExeditorApp, ForegroundResult, JobTask, PAGE_ROWS};
 use anyhow::Context;
 use eframe::egui::{self, RichText};
 use exeditor::{
-    filter::{CompiledFilter, Operator},
-    jobs::{SearchOrigin, SearchQuery, SearchState},
+    filter::{CompiledFilter, Condition, Operator, MAX_VALUE_BYTES},
+    jobs::{SearchQuery, SearchState},
     records::{RecordCursor, RecordSource},
 };
 use std::sync::{atomic::Ordering, Arc, Mutex};
+
+/// Navigation direction for «Найти» matches while keeping all rows visible.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum JumpDir {
+    First,
+    Next,
+    Prev,
+}
+
+/// Independent quick draft. The header selection is sampled only on submit.
+#[derive(Default)]
+pub(super) struct QuickSearch {
+    pub text: String,
+    regex: bool,
+    case: bool,
+    record: bool,
+    pub focus: bool,
+    find_only: bool,
+    follow: bool,
+}
+
+impl QuickSearch {
+    pub(super) fn flags(&mut self, ui: &mut egui::Ui) {
+        let rx = ui
+            .add(egui::Button::new("Regex").selected(self.regex))
+            .on_hover_text("Регулярное выражение");
+        if rx.clicked() {
+            self.regex = !self.regex;
+        }
+        let aa = ui
+            .add(egui::Button::new("Aa").selected(self.case))
+            .on_hover_text("Учитывать регистр");
+        if aa.clicked() {
+            self.case = !self.case;
+        }
+    }
+
+    pub(super) fn flags_rtl(&mut self, ui: &mut egui::Ui) {
+        let aa = ui
+            .add(egui::Button::new("Aa").selected(self.case))
+            .on_hover_text("Учитывать регистр");
+        if aa.clicked() {
+            self.case = !self.case;
+        }
+        let rx = ui
+            .add(egui::Button::new("Regex").selected(self.regex))
+            .on_hover_text("Регулярное выражение");
+        if rx.clicked() {
+            self.regex = !self.regex;
+        }
+    }
+}
 
 impl ExeditorApp {
     /// A quick substring and a compiled expression are mutually exclusive.
@@ -21,15 +73,9 @@ impl ExeditorApp {
             .or_else(|| self.applied_query.clone().map(CompiledFilter::from))
     }
 
-    pub(super) fn search_panel(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
-        ui.label(
-            RichText::new("НАЙТИ И ОТФИЛЬТРОВАТЬ")
-                .small()
-                .strong()
-                .color(MUTED),
-        );
-        ui.add_space(8.0);
-        let enabled = self.foreground.as_ref().is_none_or(|task| task.page)
+    pub(super) fn can_query(&self) -> bool {
+        self.document.source.is_some()
+            && self.foreground.as_ref().is_none_or(|task| task.page)
             && self.editor.is_none()
             && self.discard.is_none()
             && !self.closing
@@ -37,90 +83,256 @@ impl ExeditorApp {
                 .background
                 .as_ref()
                 .is_none_or(|job| job.label != "Экспорт")
-            && !matches!(self.pending_job, Some(JobTask::Export { .. }));
-        let apply = ui
-            .add_enabled_ui(enabled, |ui| self.search.show(ui, ctx))
-            .inner;
-        if enabled && apply {
-            match self.search.groups() {
-                Ok(groups) => {
-                    self.pending_filter = Some(groups);
-                    if let Some(task) = &self.foreground {
-                        task.cancel.store(true, Ordering::Relaxed);
-                        self.pending_page = true;
-                    } else {
-                        self.prepare_search(ctx);
-                    }
-                }
-                Err(error) => self.error = Some(format!("{error:#}")),
-            }
+            && !matches!(self.pending_job, Some(JobTask::Export { .. }))
+    }
+
+    pub(super) fn submit_query(
+        &mut self,
+        groups: Vec<Vec<Condition>>,
+        filter: bool,
+        ctx: &egui::Context,
+    ) {
+        if !self.can_query() {
+            return;
         }
-        let hint = if self.document_header && self.sort.view().is_some() {
-            "Поиск включает заголовок CSV. В отсортированной сетке он закреплён отдельно."
-        } else if self.document_header {
-            "Пустой список столбцов — все ячейки. Поиск включает заголовок CSV."
+        self.quick.find_only = !filter;
+        self.pending_filter = Some(groups);
+        if let Some(task) = &self.foreground {
+            task.cancel.store(true, Ordering::Relaxed);
+            self.pending_page = true;
         } else {
-            "Пустой список столбцов — все ячейки активной таблицы."
-        };
-        ui.label(RichText::new(hint).small().color(MUTED));
-        let Some(state) = &self.search_state else {
-            return;
-        };
-        let (count, done, partial, origin) = {
-            let state = state.lock().unwrap_or_else(|p| p.into_inner());
-            (
-                state.bitmap.count(),
-                state.progress.done,
-                state.progress.error.is_some(),
-                state.origin,
-            )
-        };
-        if self.search_revision != self.delta.revision() {
-            ui.label("Проверяем изменённую строку…");
+            self.prepare_search(ctx);
+        }
+    }
+
+    pub(super) fn quick_query(&mut self, filter: bool, ctx: &egui::Context) {
+        if self.quick.text.is_empty() || self.quick.text.len() > MAX_VALUE_BYTES {
+            self.error = Some(format!("Введите запрос от 1 до {MAX_VALUE_BYTES} байт"));
             return;
         }
-        ui.add_space(6.0);
-        if ui.checkbox(&mut self.filter, "Только совпадения").changed() {
-            self.page_start = 0;
-            self.jump = "1".into();
-            self.request_page(ctx);
-        }
-        ui.horizontal(|ui| {
-            ui.label(
-                RichText::new(number(count))
-                    .size(23.0)
-                    .strong()
-                    .color(ACCENT),
+        let column = self.grid.selected_col;
+        let operator = match (self.quick.record && column.is_none(), self.quick.regex) {
+            (false, false) => Operator::Contains,
+            (false, true) => Operator::Regex,
+            (true, false) => Operator::RecordContains,
+            (true, true) => Operator::RecordRegex,
+        };
+        let term = Condition {
+            operator,
+            columns: column.into_iter().collect(),
+            value: self.quick.text.clone(),
+            case_sensitive: self.quick.case,
+        };
+        self.submit_query(vec![vec![term]], filter, ctx);
+    }
+
+    pub(super) fn search_bar(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        let enabled = self.can_query();
+        ui.add_sized([52.0, 22.0], egui::Label::new("Поиск"))
+            .on_hover_text(
+                "«Найти» переходит к совпадениям, оставляя все строки видимыми.\n«Фильтр» скрывает неподходящие строки.",
             );
+        let has_matches = self.search_state.is_some() && !self.filter && self.sort.view().is_none();
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             if ui
-                .add_enabled(enabled, egui::Button::new("Сбросить"))
+                .button("Составной фильтр…")
+                .on_hover_text("Несколько условий по столбцам через И / ИЛИ")
                 .clicked()
             {
+                self.panels.conditions = true;
+            }
+            if ui
+                .add_enabled(enabled, egui::Button::new("Сброс"))
+                .on_hover_text("Сбросить поиск и фильтр (показать все строки)")
+                .clicked()
+            {
+                self.quick = QuickSearch::default();
+                self.grid.selected_col = None;
                 self.clear_search(ctx);
             }
+            let filter_btn = if self.filter {
+                egui::Button::new(RichText::new("Фильтр").strong().color(egui::Color32::WHITE))
+                    .fill(super::theme::ACCENT)
+                    .stroke((1.0, super::theme::ACTIVE_BORDER))
+            } else {
+                egui::Button::new(RichText::new("Фильтр").color(super::theme::TEXT))
+                    .fill(super::theme::SURFACE)
+                    .stroke((1.0, super::theme::BORDER))
+            };
+            if ui
+                .add_enabled(enabled, filter_btn)
+                .on_hover_text("Скрыть неподходящие строки и показать только совпадения")
+                .clicked()
+            {
+                self.quick_query(true, ctx);
+            }
+            super::theme::vsep(ui, 22.0);
+            let selected = self.grid.selected_col.is_some();
+            let mut record_mode = self.quick.record && !selected;
+            if ui
+                .add_enabled(
+                    !selected,
+                    egui::Button::new("Вся запись").selected(record_mode),
+                )
+                .on_hover_text(
+                    "Искать по всей сырой строке вместе с разделителями и кавычками (работает, когда не выбран столбец)",
+                )
+                .clicked()
+            {
+                record_mode = !record_mode;
+                self.quick.record = record_mode;
+            }
+            self.quick.flags_rtl(ui);
+            super::theme::vsep(ui, 22.0);
+            if let Some(col) = self.grid.selected_col {
+                let name = self.column_name(col);
+                if ui
+                    .add(
+                        egui::Button::new(
+                            RichText::new(format!(
+                                "Столбец: {}  ×",
+                                super::theme::short(&name, 12)
+                            ))
+                            .color(super::theme::LINK_TEXT),
+                        )
+                        .fill(super::theme::ACTIVE_BG)
+                        .stroke((1.0, super::theme::ACTIVE_BORDER)),
+                    )
+                    .on_hover_text(format!(
+                        "{name}\nПоиск и фильтр только в этом столбце. Нажмите или Esc — весь файл."
+                    ))
+                    .clicked()
+                {
+                    self.grid.selected_col = None;
+                }
+            } else {
+                ui.label(
+                    RichText::new(if self.document.sql.is_some() {
+                        "Вся таблица"
+                    } else {
+                        "Весь файл"
+                    })
+                    .small()
+                    .color(super::theme::MUTED),
+                )
+                .on_hover_text("Выделите заголовок столбца, чтобы искать только в нём");
+            }
+            super::theme::vsep(ui, 22.0);
+            let (next_resp, next_rect, next_fg) = super::theme::icon_button_rect(
+                ui,
+                egui::vec2(26.0, 23.0),
+                enabled && has_matches,
+                false,
+            );
+            super::theme::draw_triangle_v(ui.painter(), next_rect.center(), 4.5, false, next_fg);
+            if next_resp
+                .on_hover_text("Следующее совпадение (F3)")
+                .clicked()
+            {
+                self.jump_match(JumpDir::Next, ctx);
+            }
+            let (prev_resp, prev_rect, prev_fg) = super::theme::icon_button_rect(
+                ui,
+                egui::vec2(26.0, 23.0),
+                enabled && has_matches,
+                false,
+            );
+            super::theme::draw_triangle_v(ui.painter(), prev_rect.center(), 4.5, true, prev_fg);
+            if prev_resp
+                .on_hover_text("Предыдущее совпадение (Shift+F3)")
+                .clicked()
+            {
+                self.jump_match(JumpDir::Prev, ctx);
+            }
+            let find_clicked = ui
+                .add_enabled(enabled, egui::Button::new("Найти"))
+                .on_hover_text("Перейти к совпадению, сохраняя все строки видимыми")
+                .clicked();
+            let input_w = ui.available_width().max(80.0);
+            let input = ui
+                .allocate_ui_with_layout(
+                    egui::vec2(input_w, 24.0),
+                    egui::Layout::left_to_right(egui::Align::Center),
+                    |ui| {
+                        ui.add(
+                            egui::TextEdit::singleline(&mut self.quick.text)
+                                .id(egui::Id::new("search_field"))
+                                .hint_text("Найти текст…   Ctrl+F")
+                                .char_limit(MAX_VALUE_BYTES)
+                                .desired_width(input_w),
+                        )
+                    },
+                )
+                .inner;
+            if std::mem::take(&mut self.quick.focus) {
+                input.request_focus();
+            }
+            let enter = input.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+            if find_clicked || (enabled && enter) {
+                self.quick_query(false, ctx);
+            }
         });
-        let status = if partial {
-            "Поиск прерван. Показана проверенная часть."
-        } else if done {
-            "совпадений во всей таблице"
-        } else {
-            "совпадений · поиск продолжается"
-        };
-        let path = match origin {
-            SearchOrigin::Source => "исходник",
-            SearchOrigin::Columns => "колонки",
-            SearchOrigin::Rows => "записи HDD",
-            SearchOrigin::Mask => "маска HDD",
-            SearchOrigin::HotMask => "маска SSD",
-        };
-        ui.label(
-            RichText::new(format!("{status} · {path}"))
-                .small()
-                .color(MUTED),
-        );
-        if self.search.dirty {
-            ui.weak("Сетка и экспорт используют предыдущий фильтр. Нажмите «Найти строки» для обновления.");
+    }
+
+    /// Find highlights the original bitmap even in a sorted view. In source
+    /// order, rank/select also gives a direct jump without scanning the grid.
+    pub(super) fn follow_match(&mut self, ctx: &egui::Context) {
+        if self.quick.follow && self.foreground.is_none() {
+            self.jump_match(JumpDir::First, ctx);
         }
+    }
+
+    pub(super) fn jump_match(&mut self, dir: JumpDir, ctx: &egui::Context) {
+        let Some(search) = &self.search_state else {
+            return;
+        };
+        if self.filter || self.sort.view().is_some() {
+            self.quick.follow = false;
+            return;
+        }
+        let skip = u64::from(self.document.header);
+        let (target, done) = {
+            let state = search.lock().unwrap_or_else(|p| p.into_inner());
+            let first = state.bitmap.rank(skip);
+            let total = state.bitmap.count();
+            let chosen = match dir {
+                JumpDir::First => state.bitmap.select(first),
+                JumpDir::Next => {
+                    let rank = state.bitmap.rank(self.grid.top + skip + 1);
+                    state
+                        .bitmap
+                        .select(rank)
+                        .or_else(|| state.bitmap.select(first))
+                }
+                JumpDir::Prev => {
+                    let rank_before = state.bitmap.rank(self.grid.top + skip);
+                    if rank_before > first {
+                        state.bitmap.select(rank_before - 1)
+                    } else if total > first {
+                        state.bitmap.select(total - 1)
+                    } else {
+                        None
+                    }
+                }
+            };
+            (chosen, state.progress.done)
+        };
+        if let Some(row) = target {
+            self.quick.follow = false;
+            self.navigate(row.saturating_sub(skip), ctx);
+        } else if done {
+            self.quick.follow = false;
+        }
+    }
+
+    pub(super) fn show_matches(&mut self, filter: bool, ctx: &egui::Context) {
+        self.quick.follow = false;
+        self.filter = filter;
+        self.grid.top = 0;
+        self.page_start = 0;
+        self.jump = "1".into();
+        self.page = None;
+        self.request_page(ctx);
     }
 
     /// Wait for a cancelled page reader before using the foreground worker.
@@ -162,13 +374,15 @@ impl ExeditorApp {
         self.search_state = Some(state.clone());
         self.search.dirty = false;
         self.search_revision = self.delta.revision();
-        self.filter = true;
+        self.filter = !std::mem::take(&mut self.quick.find_only);
+        self.quick.follow = !self.filter && self.sort.view().is_none();
+        self.grid.top = 0;
         self.page_start = 0;
         self.jump = "1".into();
         self.page = None;
         self.queue_job(JobTask::Search {
             source,
-            index: self.index.clone(),
+            index: self.document.index.clone(),
             delta: self.delta.snapshot(),
             query,
             state,
@@ -188,10 +402,7 @@ impl ExeditorApp {
         self.search_state = None;
         self.applied_query = None;
         self.applied_expression = None;
-        self.filter = false;
-        self.page_start = 0;
-        self.jump = "1".into();
-        self.request_page(ctx);
+        self.show_matches(false, ctx);
     }
 
     /// The edit validator can evaluate its prospective decoded row directly.
@@ -209,6 +420,13 @@ impl ExeditorApp {
         if !changed {
             return;
         }
+        if self
+            .cell
+            .target
+            .is_some_and(|t| self.delta.last_change() == Some((t.row, t.column)))
+        {
+            self.refresh_cell();
+        }
         let (Some(filter), Some(source), Some((row, _))) = (
             self.active_filter(),
             self.active_table(),
@@ -217,7 +435,7 @@ impl ExeditorApp {
             return;
         };
         let delta = self.delta.snapshot_row(row);
-        let index = self.index.clone();
+        let index = self.document.index.clone();
         if self.filter {
             self.page = None;
         }

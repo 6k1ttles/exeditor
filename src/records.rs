@@ -6,7 +6,7 @@
 
 use crate::cache::TableId;
 use crate::delta::DeltaSnapshot;
-use crate::storage::{CsvOptions, Encoding, Source};
+use crate::storage::{CsvDialect, CsvOptions, Encoding, Source};
 use anyhow::{Context, Result};
 use std::borrow::Cow;
 use std::sync::Arc;
@@ -134,8 +134,18 @@ pub(crate) fn record_text<'a>(
 /// Encode Unicode cells with exactly the quoting rules of a CSV export.
 /// The decoded text of a Windows-1251 row may exceed its source byte limit.
 pub(crate) fn render(fields: &[String], delimiter: u8) -> Result<String> {
+    render_with_dialect(fields, delimiter, CsvDialect::Standard)
+}
+
+/// Encode Unicode cells using the specified CSV dialect.
+pub(crate) fn render_with_dialect(
+    fields: &[String],
+    delimiter: u8,
+    dialect: CsvDialect,
+) -> Result<String> {
     let options = CsvOptions {
         delimiter,
+        dialect,
         encoding: Encoding::Utf8,
         max_record_bytes: usize::MAX,
     };

@@ -13,6 +13,7 @@ use std::collections::{HashSet, VecDeque};
 use std::path::PathBuf;
 use std::sync::{atomic::Ordering, Arc};
 use std::thread::{self, JoinHandle};
+use std::time::Instant;
 
 const MIB: u64 = 1024 * 1024;
 
@@ -38,6 +39,7 @@ struct Running {
     rows: u64,
     hot: bool,
     target: Option<Accelerator>,
+    started: Instant,
 }
 
 fn label(target: Option<Accelerator>) -> String {
@@ -81,6 +83,27 @@ impl CachePanel {
 
     pub fn active(&self) -> bool {
         self.running.is_some()
+    }
+
+    pub fn set_mode(&self, mode: exeditor::jobs::IoMode) {
+        if let Some(task) = &self.running {
+            task.control.set_mode(mode);
+        }
+    }
+
+    pub fn has_summary(&self) -> bool {
+        self.summary_ready
+    }
+
+    pub fn has_rows(&self) -> bool {
+        self.ready.contains(&Accelerator::Rows)
+    }
+
+    pub fn trigram_count(&self) -> usize {
+        self.ready
+            .iter()
+            .filter(|t| **t != Accelerator::Rows)
+            .count()
     }
 
     fn enqueue(&mut self, target: Accelerator) {
@@ -133,6 +156,28 @@ impl CachePanel {
         *field = path.to_string_lossy().into_owned();
     }
 
+    pub fn set_profile_settings(
+        &mut self,
+        hdd: String,
+        ssd: String,
+        file_quota_mib: u64,
+        total_quota_mib: u64,
+    ) {
+        self.hdd = hdd;
+        self.ssd = ssd;
+        self.policy.file_quota = file_quota_mib.min(1_048_576) * MIB;
+        self.policy.total_quota = total_quota_mib.min(1_048_576) * MIB;
+    }
+
+    pub fn profile_settings(&self) -> (String, String, u64, u64) {
+        (
+            self.hdd.clone(),
+            self.ssd.clone(),
+            self.policy.file_quota / MIB,
+            self.policy.total_quota / MIB,
+        )
+    }
+
     /// Return the requested folder tier. Native folder selection runs in the
     /// usual foreground worker so the UI stays responsive.
     pub fn settings(&mut self, ui: &mut egui::Ui) -> Option<bool> {
@@ -140,21 +185,35 @@ impl CachePanel {
         ui.strong("Кеш при следующем открытии");
         let mut pick = None;
         egui::Grid::new("disk_policy")
-            .num_columns(3)
+            .num_columns(2)
+            .spacing([12.0, 6.0])
             .show(ui, |ui| {
                 for (hot, name, field, hint) in [
                     (false, "HDD", &mut self.hdd, "Рядом с файлом"),
                     (true, "SSD", &mut self.ssd, "Отключён"),
                 ] {
                     ui.label(name);
-                    ui.add(
-                        egui::TextEdit::singleline(field)
-                            .hint_text(hint)
-                            .desired_width(255.0),
-                    );
-                    if ui.button("Выбрать…").clicked() {
-                        pick = Some(hot);
-                    }
+                    ui.horizontal(|ui| {
+                        ui.add(
+                            egui::TextEdit::singleline(field)
+                                .hint_text(hint)
+                                .desired_width(220.0),
+                        );
+                        if ui.button("Выбрать…").clicked() {
+                            pick = Some(hot);
+                        }
+                        if ui
+                            .add_enabled(!field.is_empty(), egui::Button::new("Сброс"))
+                            .on_hover_text(if hot {
+                                "Отключить SSD-ускорение"
+                            } else {
+                                "Хранить кеш рядом с исходным файлом"
+                            })
+                            .clicked()
+                        {
+                            field.clear();
+                        }
+                    });
                     ui.end_row();
                 }
                 for (label, quota) in [
@@ -180,6 +239,12 @@ impl CachePanel {
             "SSD хранит карты, сводки, маски и порядок строк. Пустой путь или нулевая квота отключают SSD.",
         );
         pick
+    }
+
+    pub fn progress(&self) -> Option<(String, f32)> {
+        let task = self.running.as_ref()?;
+        let rows = task.progress.rows.load(Ordering::Relaxed);
+        Some((label(task.target), rows as f32 / task.rows.max(1) as f32))
     }
 
     pub fn status(&mut self, ui: &mut egui::Ui) {
@@ -252,12 +317,24 @@ impl ExeditorApp {
                 return;
             }
             let task = self.cache.running.take().unwrap();
+            let elapsed = task.started.elapsed();
+            let dur_s = super::stats::fmt_duration_sec(elapsed);
+            let written = task.progress.written.load(Ordering::Relaxed);
+            let done_rows = task.progress.rows.load(Ordering::Relaxed);
             let result = task.handle.join();
             if !self.cache.requested {
                 self.cache.retry = true;
                 self.cache.failed = task.target;
                 self.cache.label = match result {
-                    _ if task.control.is_cancelled() => "Остановлен".into(),
+                    _ if task.control.is_cancelled() => {
+                        self.stats.record(
+                            super::stats::OpKind::Cache,
+                            elapsed,
+                            (done_rows > 0).then_some(done_rows),
+                            format!("{} · отменено", label(task.target)),
+                        );
+                        "Остановлен".into()
+                    }
                     Ok(Ok(outcome)) => {
                         self.cache.retry = false;
                         self.cache.failed = None;
@@ -266,6 +343,12 @@ impl ExeditorApp {
                         } else {
                             self.cache.summary_ready = outcome.summary_ready;
                         }
+                        self.stats.record_cache_build(
+                            task.target,
+                            outcome.reused,
+                            outcome.summary_ready,
+                            written,
+                        );
                         let state = if outcome.reused {
                             "Загружен"
                         } else {
@@ -278,10 +361,37 @@ impl ExeditorApp {
                         } else {
                             "HDD"
                         };
-                        format!("{} · {state} · {tier}", label(task.target))
+                        let title = label(task.target);
+                        let msg = format!("{title} · {state} · {tier} · {dur_s}");
+                        self.stats.record(
+                            super::stats::OpKind::Cache,
+                            elapsed,
+                            (done_rows > 0).then_some(done_rows),
+                            format!("{title} · {state} · {tier}"),
+                        );
+                        if self.background.is_none() {
+                            self.notice = format!("Кеш «{title}» — {state} ({tier}) за {dur_s}");
+                        }
+                        msg
                     }
-                    Ok(Err(error)) => format!("Кеш недоступен · {error}"),
-                    Err(_) => "Ошибка потока кеша".into(),
+                    Ok(Err(error)) => {
+                        self.stats.record(
+                            super::stats::OpKind::Cache,
+                            elapsed,
+                            None,
+                            format!("{} · ошибка", label(task.target)),
+                        );
+                        format!("Кеш недоступен · {error}")
+                    }
+                    Err(_) => {
+                        self.stats.record(
+                            super::stats::OpKind::Cache,
+                            elapsed,
+                            None,
+                            format!("{} · сбой потока", label(task.target)),
+                        );
+                        "Ошибка потока кеша".into()
+                    }
                 };
             }
         }
@@ -294,7 +404,11 @@ impl ExeditorApp {
             return;
         }
         let rows = {
-            let index = self.index.read().unwrap_or_else(|e| e.into_inner());
+            let index = self
+                .document
+                .index
+                .read()
+                .unwrap_or_else(|e| e.into_inner());
             if !index.complete() || index.needs_index_job() {
                 return;
             }
@@ -304,6 +418,7 @@ impl ExeditorApp {
             return;
         };
         let hot = self
+            .document
             .source
             .as_ref()
             .is_some_and(|file| file.policy().ssd.is_some());
@@ -341,6 +456,7 @@ impl ExeditorApp {
             rows,
             hot: hot && target.is_none(),
             target,
+            started: Instant::now(),
         });
     }
 

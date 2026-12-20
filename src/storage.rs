@@ -35,10 +35,23 @@ pub enum Encoding {
     Windows1251 = 1,
 }
 
+/// CSV quoting dialect. Numeric tags are part of the navigation and cache keys.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[repr(u8)]
+pub enum CsvDialect {
+    /// Strict RFC 4180 quoting with escaped quotes and multiline fields.
+    #[default]
+    Standard = 0,
+    /// Quotes are ordinary characters; records end strictly at LF or CRLF.
+    Literal = 1,
+}
+
 #[derive(Debug, Clone)]
 pub struct CsvOptions {
     pub delimiter: u8,
     pub encoding: Encoding,
+    /// Quoting mode used by scanning, decoding, editing and cache keying.
+    pub dialect: CsvDialect,
     /// Largest logical record, excluding its line ending. Oversized input
     /// produces a recoverable error rather than an unbounded allocation.
     pub max_record_bytes: usize,
@@ -49,6 +62,7 @@ impl Default for CsvOptions {
         Self {
             delimiter: b',',
             encoding: Encoding::Utf8,
+            dialect: CsvDialect::Standard,
             max_record_bytes: DEFAULT_MAX_RECORD_BYTES,
         }
     }
@@ -197,10 +211,15 @@ impl Source {
     }
 
     /// Excludes the header switch, which affects presentation only.
+    /// Non-standard dialects append a NUL-prefixed tag (impossible in file paths)
+    /// so Standard caches retain their exact version 1 keys and never mix with Literal.
     pub(crate) fn navigation_key(&self) -> blake3::Hash {
         let mut key = blake3::Hasher::new();
         key.update(&[self.options.delimiter, self.options.encoding as u8]);
         key.update(&(self.options.max_record_bytes as u64).to_le_bytes());
+        if self.options.dialect != CsvDialect::Standard {
+            key.update(&[0, self.options.dialect as u8]);
+        }
         key.update(self.path.as_os_str().as_encoded_bytes());
         key.finalize()
     }

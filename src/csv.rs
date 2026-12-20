@@ -7,7 +7,7 @@ use anyhow::{bail, ensure, Context, Result};
 use memchr::{memchr, memchr2};
 
 use crate::records::{RecordRef, RecordSource};
-use crate::storage::{CsvOptions, Encoding, Reader, Source};
+use crate::storage::{CsvDialect, CsvOptions, Encoding, Reader, Source};
 use std::sync::Arc;
 
 pub(crate) mod scan;
@@ -47,6 +47,42 @@ impl RecordSource for Source {
 pub const MAX_FIELDS: usize = 4096;
 pub const UTF8_BOM: &[u8] = b"\xef\xbb\xbf";
 
+/// Result of locating one CSV record boundary within an in-memory buffer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RecordPreview {
+    /// Total bytes consumed, including the trailing LF or CRLF if present.
+    pub consumed: usize,
+    /// Record payload bytes, excluding the trailing LF or CRLF.
+    pub payload_len: usize,
+}
+
+/// Scan a single record boundary from an in-memory preview slice.
+/// Returns `Ok(None)` when `eof` is `false` and the record extends past `bytes`.
+pub fn scan_one_record(
+    bytes: &[u8],
+    start: u64,
+    options: &CsvOptions,
+    eof: bool,
+) -> Result<Option<RecordPreview>> {
+    validate_options(options)?;
+    if bytes.is_empty() {
+        return Ok(None);
+    }
+    Ok(scan::RecordScanner::default()
+        .advance(bytes, start, options, eof)?
+        .map(|b| RecordPreview {
+            consumed: b.consumed,
+            payload_len: b.payload_len,
+        }))
+}
+
+fn display_delimiter(delimiter: u8) -> String {
+    match delimiter {
+        b'\t' => "\\t".to_owned(),
+        b => char::from(b).to_string(),
+    }
+}
+
 fn validate_options(options: &CsvOptions) -> Result<()> {
     ensure!(
         options.delimiter.is_ascii() && !matches!(options.delimiter, b'"' | b'\r' | b'\n' | 0),
@@ -83,9 +119,10 @@ pub fn decode_record_at(
 
 /// Decode one record without its LF or CRLF terminator.
 ///
-/// Quotes are legal only at the beginning of a field. After the closing quote,
-/// only a delimiter or end of record is accepted. Escaped quotes and embedded
-/// LF/CRLF are supported. Invalid encoding is an error, never lossy replacement.
+/// In `CsvDialect::Standard`, quotes are legal only at the beginning of a field,
+/// escaped quotes and embedded LF/CRLF are supported, and malformed quoting fails.
+/// In `CsvDialect::Literal`, quotes are treated as ordinary characters and fields
+/// split strictly on `options.delimiter`. Invalid encoding is always an error.
 pub fn decode_record(bytes: &[u8], options: &CsvOptions) -> Result<Vec<String>> {
     validate_options(options)?;
     ensure!(
@@ -96,6 +133,21 @@ pub fn decode_record(bytes: &[u8], options: &CsvOptions) -> Result<Vec<String>> 
     let delimiter = options.delimiter;
     let mut fields = Vec::new();
     let mut cursor = 0;
+    if options.dialect == CsvDialect::Literal {
+        loop {
+            ensure!(
+                fields.len() < MAX_FIELDS,
+                "CSV record exceeds {MAX_FIELDS} columns"
+            );
+            let start = cursor;
+            cursor += memchr(delimiter, &bytes[cursor..]).unwrap_or(bytes.len() - cursor);
+            fields.push(decode_bytes(&bytes[start..cursor], options.encoding)?);
+            if cursor == bytes.len() {
+                return Ok(fields);
+            }
+            cursor += 1;
+        }
+    }
     loop {
         ensure!(
             fields.len() < MAX_FIELDS,
@@ -193,6 +245,21 @@ pub fn encode_record(fields: &[String], options: &CsvOptions) -> Result<Vec<u8>>
                 bytes
             }
         };
+        if options.dialect == CsvDialect::Literal {
+            ensure!(
+                memchr(options.delimiter, &bytes).is_none(),
+                "В режиме «Игнорировать кавычки» ячейка {} не может содержать разделитель '{}'. Выключите режим или уберите разделитель.",
+                column + 1,
+                display_delimiter(options.delimiter)
+            );
+            ensure!(
+                memchr2(b'\r', b'\n', &bytes).is_none(),
+                "В режиме «Игнорировать кавычки» ячейка {} не может содержать перевод строки. Выключите режим или уберите перевод строки.",
+                column + 1
+            );
+            append_bounded(&mut output, &bytes, options.max_record_bytes)?;
+            continue;
+        }
         // A single empty field needs explicit quotes: an empty byte sequence at
         // EOF is an empty file, not an empty logical CSV record.
         // At the beginning of a file unquoted U+FEFF would be read as a BOM,

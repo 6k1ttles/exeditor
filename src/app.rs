@@ -1,16 +1,40 @@
+//! Desktop controller. Workers exchange bounded pages, immutable plans and
+//! validated edits. Only the UI thread publishes a new document or view.
 mod cache;
+mod cell_bar;
+mod columns;
 mod conditions;
+mod grid;
+mod import;
+mod menu;
 mod page;
+mod preview;
+mod profile;
 mod search;
+mod settings;
 mod sort;
+mod stats;
+mod status;
 mod table;
+mod theme;
+mod toolbar;
 
 use self::cache::{CachePanel, OpenSettings};
+use self::cell_bar::{CellEditorState, LoadedCell};
+use self::columns::GridState;
 use self::conditions::FilterEditor;
+use self::import::{ImportAction, ImportConfig, ImportSession};
+use self::menu::Panels;
 use self::page::{read_bitmap_page, read_page};
+use self::profile::{ColumnPrefs, RecentFile, UserProfile};
+use self::search::QuickSearch;
+use self::settings::SettingsState;
+use self::stats::{OpKind, SessionStats};
 use self::table::{OpenProgress, SqlSession, Table};
+use self::theme::MUTED;
 use std::{
-    path::PathBuf,
+    collections::{HashMap, HashSet},
+    path::{Path, PathBuf},
     sync::{
         atomic::{AtomicBool, Ordering},
         mpsc, Arc, Mutex, RwLock,
@@ -19,27 +43,23 @@ use std::{
     time::{Duration, Instant},
 };
 
-use anyhow::{bail, Result};
-use eframe::egui::{self, Color32, RichText};
+use anyhow::Result;
+use eframe::egui;
 use exeditor::{
     delta::{DeltaBuffer, DeltaSnapshot},
     filter::{CompiledFilter, Condition},
     index::{NavigationStatus, SparseIndex},
     jobs::{self, IoMode, JobControl, JobProgress, SearchHit, SearchQuery, SearchState},
     records::{RecordCursor, RecordSource},
-    storage::{CsvOptions, Encoding, Source},
+    storage::{CsvDialect, CsvOptions, Encoding, Source},
 };
 
 const PAGE_ROWS: usize = 128;
-const COLUMNS: usize = 12;
 const PREVIEW_CHARS: usize = 180;
 const MAX_EDIT_BYTES: usize = 1024 * 1024;
 const PAGE_REFRESH_INTERVAL: Duration = Duration::from_millis(300);
 const DELTA_BYTES: usize = 32 * 1024 * 1024;
 const HISTORY_BYTES: usize = 16 * 1024 * 1024;
-const ACCENT: Color32 = Color32::from_rgb(65, 212, 180);
-const MUTED: Color32 = Color32::from_rgb(142, 157, 174);
-
 type SharedIndex = Arc<RwLock<SparseIndex>>;
 
 struct PageRow {
@@ -52,7 +72,7 @@ struct PageRow {
 
 struct Page {
     start: u64,
-    column: usize,
+    columns: Vec<usize>,
     filtered: bool,
     rows: Vec<PageRow>,
     eof: bool,
@@ -88,8 +108,10 @@ struct EditValue {
 
 enum ForegroundResult {
     Opened(Opened),
+    PickedFile(Option<PathBuf>, bool),
     Page(Page),
-    Edit(EditValue),
+    Cell(LoadedCell),
+    CopyName(String),
     ValidatedEdit(EditValue, Option<bool>),
     Rechecked(u64, bool),
     Compiled(CompiledFilter),
@@ -134,6 +156,7 @@ struct Background {
     progress: Arc<Mutex<JobProgress>>,
     search: Option<Arc<Mutex<SearchState>>>,
     label: &'static str,
+    started: Instant,
     user_paused: bool,
 }
 
@@ -154,18 +177,47 @@ impl Background {
     }
 }
 
+#[derive(Clone)]
+struct ReopenParams {
+    path: PathBuf,
+    delimiter: u8,
+    encoding: Encoding,
+    dialect: CsvDialect,
+    header: bool,
+}
+
+struct PendingOpenPrefs {
+    hidden_cols: HashSet<usize>,
+    saved_cols: HashMap<usize, ColumnPrefs>,
+    saved_sql_table: Option<String>,
+}
+
 enum DiscardAction {
     Open,
-    Path(PathBuf),
+    OpenDirect,
+    Import(PathBuf),
+    OpenLast(PathBuf),
+    Reopen(ReopenParams),
     Exit,
 }
 
-pub struct ExeditorApp {
-    cache: CachePanel,
-    sort: sort::SortPanel,
+/// Source identity, navigation and active SQL catalog always switch together.
+/// A failed open leaves these handles and the live edits intact.
+struct DocumentSession {
     source: Option<Arc<Source>>,
     sql: Option<Box<SqlSession>>,
     index: SharedIndex,
+    header: bool,
+}
+
+pub struct ExeditorApp {
+    document: DocumentSession,
+    grid: GridState,
+    cell: CellEditorState,
+    panels: Panels,
+    quick: QuickSearch,
+    cache: CachePanel,
+    sort: sort::SortPanel,
     headings: Vec<String>,
     delta: DeltaBuffer,
     foreground: Option<Foreground>,
@@ -174,7 +226,6 @@ pub struct ExeditorApp {
     pending_job: Option<JobTask>,
     page: Option<Page>,
     page_start: u64,
-    column_start: usize,
     jump: String,
     filter: bool,
     search: FilterEditor,
@@ -184,19 +235,26 @@ pub struct ExeditorApp {
     applied_expression: Option<CompiledFilter>,
     search_revision: u64,
     editor: Option<EditValue>,
-    focus_editor: bool,
     delimiter: u8,
     encoding: Encoding,
+    dialect: CsvDialect,
     header: bool,
+    extra_columns: bool,
+    preview_limit: usize,
     mode: IoMode,
+    profile: UserProfile,
+    profile_dirty: bool,
+    import: Option<ImportSession>,
+    pending_prefs: Option<PendingOpenPrefs>,
     settings: bool,
+    settings_ui: SettingsState,
     discard: Option<DiscardAction>,
     allow_close: bool,
     closing: bool,
-    document_header: bool,
     error: Option<String>,
     notice: String,
     page_poll: Instant,
+    stats: SessionStats,
     startup_path: Option<PathBuf>,
 }
 
@@ -318,24 +376,24 @@ fn validate_edit<S: RecordSource>(
 
 impl ExeditorApp {
     pub fn new(cc: &eframe::CreationContext<'_>, path: Option<PathBuf>) -> Self {
-        let mut style = (*cc.egui_ctx.style()).clone();
-        style.visuals = egui::Visuals::dark();
-        style.visuals.panel_fill = Color32::from_rgb(19, 25, 34);
-        style.visuals.window_fill = Color32::from_rgb(26, 34, 44);
-        style.visuals.extreme_bg_color = Color32::from_rgb(14, 19, 27);
-        style.visuals.selection.bg_fill = Color32::from_rgb(31, 93, 84);
-        style.visuals.selection.stroke = egui::Stroke::new(1.0_f32, ACCENT);
-        style.visuals.widgets.active.bg_fill = Color32::from_rgb(33, 98, 87);
-        style.visuals.widgets.hovered.bg_fill = Color32::from_rgb(44, 62, 73);
-        style.spacing.item_spacing = egui::vec2(8.0, 8.0);
-        style.spacing.button_padding = egui::vec2(12.0, 7.0);
-        cc.egui_ctx.set_style(style);
+        theme::install(&cc.egui_ctx);
+        let profile = UserProfile::load();
+        let mut cache = CachePanel::default();
+        profile.apply_to_cache(&mut cache);
+        let mode = profile.io_mode;
         Self {
-            cache: CachePanel::default(),
+            document: DocumentSession {
+                source: None,
+                sql: None,
+                index: Arc::new(RwLock::new(SparseIndex::new(65_536))),
+                header: true,
+            },
+            grid: GridState::default(),
+            cell: CellEditorState::default(),
+            panels: Panels::default(),
+            quick: QuickSearch::default(),
+            cache,
             sort: sort::SortPanel::default(),
-            source: None,
-            sql: None,
-            index: Arc::new(RwLock::new(SparseIndex::new(65_536))),
             headings: Vec::new(),
             delta: DeltaBuffer::new(DELTA_BYTES, HISTORY_BYTES),
             foreground: None,
@@ -344,7 +402,6 @@ impl ExeditorApp {
             pending_job: None,
             page: None,
             page_start: 0,
-            column_start: 0,
             jump: "1".into(),
             filter: false,
             search: FilterEditor::default(),
@@ -354,19 +411,26 @@ impl ExeditorApp {
             applied_expression: None,
             search_revision: 0,
             editor: None,
-            focus_editor: false,
-            delimiter: b',',
-            encoding: Encoding::Utf8,
-            header: true,
-            mode: IoMode::Balanced,
+            delimiter: profile.default_delimiter,
+            encoding: profile.default_encoding,
+            dialect: profile.default_dialect,
+            header: profile.default_header,
+            extra_columns: true,
+            preview_limit: profile.default_preview_limit,
+            mode,
+            profile,
+            profile_dirty: false,
+            import: None,
+            pending_prefs: None,
             settings: false,
+            settings_ui: SettingsState::default(),
             discard: None,
             allow_close: false,
             closing: false,
-            document_header: true,
             error: None,
             notice: "Готов к работе".into(),
             page_poll: Instant::now(),
+            stats: SessionStats::default(),
             startup_path: path,
         }
     }
@@ -404,25 +468,89 @@ impl ExeditorApp {
         CsvOptions {
             delimiter: self.delimiter,
             encoding: self.encoding,
+            dialect: self.dialect,
             ..Default::default()
         }
     }
 
+    pub(super) fn sync_extra_columns(&mut self) {
+        self.grid.max_visible_cols = (self.document.sql.is_none()
+            && !self.extra_columns
+            && self.document.header
+            && !self.headings.is_empty())
+        .then_some(self.headings.len());
+        self.grid.rebuild();
+    }
+
+    pub(super) fn set_extra_columns(&mut self, enabled: bool) {
+        if self.extra_columns != enabled {
+            self.extra_columns = enabled;
+            self.sync_extra_columns();
+            self.mark_profile_dirty();
+        }
+    }
+
+    pub(super) fn mark_profile_dirty(&mut self) {
+        self.profile_dirty = true;
+    }
+
+    fn save_active_profile(&mut self) {
+        self.profile.capture_cache(&self.cache);
+        self.profile.io_mode = self.mode;
+        if let Some(source) = &self.document.source {
+            let mut entry = RecentFile {
+                path: source.path.clone(),
+                delimiter: source.options.delimiter,
+                encoding: source.options.encoding,
+                dialect: source.options.dialect,
+                header: self.document.header,
+                extra_columns: self.extra_columns,
+                preview_limit: self.preview_limit,
+                sql_table: self
+                    .document
+                    .sql
+                    .as_ref()
+                    .map(|sql| sql.table().name().to_owned()),
+                columns: if self.document.sql.is_none() {
+                    self.grid.export_prefs()
+                } else {
+                    HashMap::new()
+                },
+            };
+            if self.document.sql.is_some() {
+                if let Some(prev) = self.profile.find(&source.path) {
+                    entry.delimiter = prev.delimiter;
+                    entry.dialect = prev.dialect;
+                    entry.header = prev.header;
+                }
+            }
+            self.profile.upsert_recent(entry);
+        }
+        self.profile.save();
+        self.profile_dirty = false;
+    }
+
     fn active_table(&self) -> Option<Arc<Table>> {
-        Some(Arc::new(match &self.sql {
+        Some(Arc::new(match &self.document.sql {
             Some(session) => Table::Sql(session.table().clone()),
-            None => Table::Csv(self.source.clone()?),
+            None => Table::Csv(self.document.source.clone()?),
         }))
     }
 
     fn total_changes(&self) -> usize {
-        self.delta.len() + self.sql.as_ref().map_or(0, |sql| sql.parked_changes)
+        self.delta.len()
+            + self
+                .document
+                .sql
+                .as_ref()
+                .map_or(0, |sql| sql.parked_changes)
     }
 
     /// Discard table-local work before changing row identity. In-flight search
     /// results are isolated in their old state until the worker exits.
     fn reset_view(&mut self) {
         self.cache.switch();
+        self.stats.reset_file();
         self.sort = sort::SortPanel::default();
         if let Some(job) = &self.background {
             job.control.cancel();
@@ -440,14 +568,20 @@ impl ExeditorApp {
         self.search_state = None;
         self.search = FilterEditor::default();
         self.page_start = 0;
-        self.column_start = 0;
+        self.grid = GridState {
+            session: self.grid.session.wrapping_add(1),
+            ..GridState::default()
+        };
+        self.cell = CellEditorState::default();
+        self.quick = QuickSearch::default();
+        self.panels = Panels::default();
         self.jump = "1".into();
         self.page = None;
         self.error = None;
     }
 
     fn switch_table(&mut self, id: usize, ctx: &egui::Context) {
-        let Some(sql) = self.sql.as_mut() else {
+        let Some(sql) = self.document.sql.as_mut() else {
             return;
         };
         if id == sql.active
@@ -462,12 +596,14 @@ impl ExeditorApp {
         }
         let table = sql.table().clone();
         self.reset_view();
-        self.index = Arc::new(RwLock::new(table.navigation()));
+        self.document.index = Arc::new(RwLock::new(table.navigation()));
         self.headings = table::headings(&table);
         self.notice = format!("{} · {} строк", table.name(), number(table.row_count()));
+        self.mark_profile_dirty();
         self.request_page(ctx);
     }
 
+    /// Open Screen 1 (import preview) for a chosen path, or open the file picker first.
     fn request_open(&mut self, path: Option<PathBuf>, ctx: &egui::Context) {
         if self.foreground.is_some()
             || self.editor.is_some()
@@ -477,15 +613,214 @@ impl ExeditorApp {
             return;
         }
         if self.total_changes() > 0 {
-            self.discard = Some(path.map(DiscardAction::Path).unwrap_or(DiscardAction::Open));
+            self.discard = Some(path.map(DiscardAction::Import).unwrap_or(DiscardAction::Open));
             return;
         }
-        self.open_now(path, ctx);
+        match path {
+            Some(path) => {
+                if self.profile.skip_import_for_known && self.profile.find(&path).is_some() {
+                    self.open_with_last_settings(&path, ctx);
+                } else {
+                    self.begin_import(path, ctx);
+                }
+            }
+            None => self.pick_file_dialog(false, ctx),
+        }
+    }
+
+    /// Skip Screen 1 and immediately open with the file's last saved profile settings.
+    fn request_open_last(&mut self, path: Option<PathBuf>, ctx: &egui::Context) {
+        if self.foreground.is_some()
+            || self.editor.is_some()
+            || self.discard.is_some()
+            || self.closing
+        {
+            return;
+        }
+        if self.total_changes() > 0 {
+            self.discard = Some(
+                path.map(DiscardAction::OpenLast)
+                    .unwrap_or(DiscardAction::OpenDirect),
+            );
+            return;
+        }
+        match path {
+            Some(path) => self.open_with_last_settings(&path, ctx),
+            None => self.pick_file_dialog(true, ctx),
+        }
+    }
+
+    fn pick_file_dialog(&mut self, skip_preview: bool, ctx: &egui::Context) {
+        self.spawn_foreground(ctx, move |_| {
+            let path = rfd::FileDialog::new()
+                .add_filter("Табличные данные", &["csv", "tsv", "txt", "sql"])
+                .add_filter("SQL-дамп", &["sql"])
+                .add_filter("Все файлы", &["*"])
+                .pick_file();
+            Ok(ForegroundResult::PickedFile(path, skip_preview))
+        });
+    }
+
+    fn begin_import(&mut self, path: PathBuf, ctx: &egui::Context) {
+        let saved = self.profile.find(&path).cloned();
+        self.import = Some(ImportSession::start(
+            path,
+            saved.as_ref(),
+            &self.profile,
+            ctx,
+        ));
+        self.error = None;
+        ctx.request_repaint();
+    }
+
+    fn open_with_last_settings(&mut self, path: &Path, ctx: &egui::Context) {
+        if let Some(saved) = self.profile.find(path).cloned() {
+            self.delimiter = saved.delimiter;
+            self.encoding = saved.encoding;
+            self.dialect = saved.dialect;
+            self.header = saved.header;
+            self.extra_columns = saved.extra_columns;
+            self.preview_limit = saved.preview_limit;
+            let hidden_cols = saved
+                .columns
+                .iter()
+                .filter_map(|(&idx, prefs)| prefs.hidden.then_some(idx))
+                .collect();
+            self.pending_prefs = Some(PendingOpenPrefs {
+                hidden_cols,
+                saved_cols: saved.columns,
+                saved_sql_table: saved.sql_table,
+            });
+        } else {
+            self.delimiter = if path
+                .extension()
+                .is_some_and(|e| e.eq_ignore_ascii_case("tsv"))
+                && self.profile.default_delimiter == b','
+            {
+                b'\t'
+            } else {
+                self.profile.default_delimiter
+            };
+            self.encoding = self.profile.default_encoding;
+            self.dialect = self.profile.default_dialect;
+            self.header = self.profile.default_header;
+            self.extra_columns = true;
+            self.preview_limit = self.profile.default_preview_limit;
+            self.pending_prefs = None;
+        }
+        self.import = None;
+        self.open_now(Some(path.to_path_buf()), ctx);
+    }
+
+    fn apply_import_config(&mut self, config: ImportConfig, ctx: &egui::Context) {
+        // Release the preview buffer immediately before opening the full Source.
+        self.import = None;
+        self.delimiter = config.delimiter;
+        self.encoding = config.encoding;
+        self.dialect = config.dialect;
+        self.header = config.header;
+        self.extra_columns = config.extra_columns;
+        self.preview_limit = config.preview_limit;
+        self.pending_prefs = Some(PendingOpenPrefs {
+            hidden_cols: config.hidden_cols,
+            saved_cols: config.saved_cols,
+            saved_sql_table: config.saved_sql_table,
+        });
+        self.open_now(Some(config.path), ctx);
+    }
+
+    /// Safely reopen the current document with updated CSV/SQL parameters from Screen 2.
+    /// Existing caches under the old `navigation_key` stay untouched on disk.
+    pub(super) fn request_reopen_settings(
+        &mut self,
+        delimiter: u8,
+        encoding: Encoding,
+        dialect: CsvDialect,
+        header: bool,
+        ctx: &egui::Context,
+    ) {
+        if self.foreground.is_some()
+            || self.editor.is_some()
+            || self.discard.is_some()
+            || self.closing
+        {
+            return;
+        }
+        let Some(source) = &self.document.source else {
+            return;
+        };
+        let is_sql = self.document.sql.is_some();
+        let unchanged = if is_sql {
+            source.options.encoding == encoding
+        } else {
+            source.options.delimiter == delimiter
+                && source.options.encoding == encoding
+                && source.options.dialect == dialect
+                && self.document.header == header
+        };
+        if unchanged {
+            return;
+        }
+        let params = ReopenParams {
+            path: source.path.clone(),
+            delimiter,
+            encoding,
+            dialect,
+            header,
+        };
+        if self.total_changes() > 0 {
+            self.discard = Some(DiscardAction::Reopen(params));
+            return;
+        }
+        self.execute_reopen(params, ctx);
+    }
+
+    fn execute_reopen(&mut self, params: ReopenParams, ctx: &egui::Context) {
+        let is_sql = params
+            .path
+            .extension()
+            .is_some_and(|e| e.eq_ignore_ascii_case("sql"));
+        if !is_sql {
+            let keep_col_prefs = self.document.source.as_ref().is_some_and(|s| {
+                s.options.delimiter == params.delimiter && s.options.dialect == params.dialect
+            });
+            if keep_col_prefs {
+                let saved_cols = self.grid.export_prefs();
+                let hidden_cols = saved_cols
+                    .iter()
+                    .filter_map(|(&idx, p)| p.hidden.then_some(idx))
+                    .collect();
+                self.pending_prefs = Some(PendingOpenPrefs {
+                    hidden_cols,
+                    saved_cols,
+                    saved_sql_table: None,
+                });
+            } else {
+                self.pending_prefs = None;
+            }
+            self.delimiter = params.delimiter;
+            self.dialect = params.dialect;
+            self.header = params.header;
+        } else {
+            self.pending_prefs = self
+                .document
+                .sql
+                .as_ref()
+                .map(|sql| PendingOpenPrefs {
+                    hidden_cols: HashSet::new(),
+                    saved_cols: HashMap::new(),
+                    saved_sql_table: Some(sql.table().name().to_owned()),
+                });
+        }
+        self.encoding = params.encoding;
+        self.import = None;
+        self.open_now(Some(params.path), ctx);
     }
 
     fn open_now(&mut self, path: Option<PathBuf>, ctx: &egui::Context) {
         let options = self.cache.options(self.options());
         let header = self.header;
+        self.stats.open_started = path.is_some().then(Instant::now);
         self.notice = "Открытие файла…".into();
         let progress = Arc::new(OpenProgress {
             policy: options.policy.clone(),
@@ -528,6 +863,9 @@ impl ExeditorApp {
             return;
         }
         self.pending_page = false;
+        if self.closing {
+            return;
+        }
         let Some(source) = self.active_table() else {
             return;
         };
@@ -551,18 +889,19 @@ impl ExeditorApp {
         } else {
             None
         };
+        let columns = self.grid.projection.clone();
         let request = PageRequest {
             source,
-            index: self.index.clone(),
+            index: self.document.index.clone(),
             start: self.page_start,
-            column: self.column_start,
-            header: self.document_header,
+            column: columns.first().copied().unwrap_or(0),
+            header: self.document.header,
             hits,
         };
         self.spawn_foreground(ctx, move |cancel| {
             match sorted {
-                Some(view) => page::read_sorted(request, &view, filtered, &cancel),
-                None => read_bitmap_page(request, &cancel),
+                Some(view) => page::read_sorted(request, columns, &view, filtered, &cancel),
+                None => read_bitmap_page(request, columns, &cancel),
             }
             .map(ForegroundResult::Page)
         });
@@ -708,11 +1047,15 @@ impl ExeditorApp {
             progress,
             search,
             label,
+            started: Instant::now(),
             user_paused: false,
         });
     }
 
     fn poll(&mut self, ctx: &egui::Context) {
+        if let Some(source) = &self.document.source {
+            self.stats.observe_budget(source.policy().budget.used());
+        }
         let result = self
             .foreground
             .as_ref()
@@ -734,48 +1077,128 @@ impl ExeditorApp {
             }
             match result {
                 _ if cancelled && task.page => {}
-                _ if cancelled => self.notice = "Операция отменена".into(),
+                _ if cancelled => {
+                    self.stats.open_started = None;
+                    self.notice = "Операция отменена".into();
+                }
+                Ok(ForegroundResult::PickedFile(path, skip_preview)) => {
+                    if let Some(path) = path {
+                        if skip_preview
+                            || (self.profile.skip_import_for_known
+                                && self.profile.find(&path).is_some())
+                        {
+                            self.open_with_last_settings(&path, ctx);
+                        } else {
+                            self.begin_import(path, ctx);
+                        }
+                    } else {
+                        self.notice = "Открытие отменено".into();
+                    }
+                }
                 Ok(ForegroundResult::Opened(opened)) => {
+                    let open_elapsed = self.stats.open_started.take().map(|t| t.elapsed());
+                    self.import = None;
                     self.reset_view();
-                    self.document_header = opened.header;
-                    self.source = Some(opened.source.clone());
-                    self.sql = opened.sql;
-                    self.index = opened.index.clone();
+                    self.document.header = opened.header;
+                    self.document.source = Some(opened.source.clone());
+                    self.document.sql = opened.sql;
+                    self.document.index = opened.index.clone();
                     self.headings = opened.headings;
                     self.page = Some(opened.page);
                     self.delta = DeltaBuffer::new(DELTA_BYTES, HISTORY_BYTES);
-                    let needs_index = opened
-                        .index
-                        .read()
-                        .unwrap_or_else(|p| p.into_inner())
-                        .needs_index_job();
-                    if let Some(sql) = &self.sql {
+                    let mut restore_sql_table = None;
+                    if let Some(prefs) = self.pending_prefs.take() {
+                        if self.document.sql.is_none() {
+                            self.grid.apply_prefs(&prefs.saved_cols, &prefs.hidden_cols);
+                        } else {
+                            restore_sql_table = prefs.saved_sql_table;
+                        }
+                    }
+                    self.sync_extra_columns();
+                    if let (Some(sql), Some(target_name)) =
+                        (&self.document.sql, restore_sql_table)
+                    {
+                        if let Some(id) = sql
+                            .dump
+                            .tables()
+                            .iter()
+                            .position(|t| t.name() == target_name)
+                        {
+                            if id != sql.active {
+                                self.switch_table(id, ctx);
+                            }
+                        }
+                    }
+                    self.save_active_profile();
+                    let (needs_index, nav, open_rows) = {
+                        let index = opened.index.read().unwrap_or_else(|p| p.into_inner());
+                        (index.needs_index_job(), index.navigation(), index.rows())
+                    };
+                    let open_source = match nav {
+                        NavigationStatus::NativeHit => {
+                            self.stats.used_rows_nav = true;
+                            self.stats.nav_hits += 1;
+                            self.stats.cache_hits += 1;
+                            "из rows.nav (токен)"
+                        }
+                        NavigationStatus::DigestHit => {
+                            self.stats.used_rows_nav = true;
+                            self.stats.nav_hits += 1;
+                            self.stats.cache_hits += 1;
+                            "из rows.nav (хеш)"
+                        }
+                        NavigationStatus::Saved => {
+                            self.stats.used_rows_nav = true;
+                            "rows.nav создан"
+                        }
+                        NavigationStatus::Pending => {
+                            self.stats.nav_misses += 1;
+                            self.stats.cache_misses += 1;
+                            "с нуля"
+                        }
+                        NavigationStatus::Unavailable => "только память",
+                        NavigationStatus::MemoryOnly if self.document.sql.is_some() => "SQL-дамп",
+                        NavigationStatus::MemoryOnly => "только память",
+                    };
+                    self.stats.open_elapsed = open_elapsed;
+                    self.stats.open_source = open_source.to_owned();
+                    self.stats
+                        .observe_budget(opened.source.policy().budget.used());
+                    if let Some(elapsed) = open_elapsed {
+                        self.stats.record(
+                            OpKind::Open,
+                            elapsed,
+                            Some(open_rows),
+                            open_source.to_owned(),
+                        );
+                    }
+                    let dur_tail = open_elapsed
+                        .map(|d| format!(" за {}", stats::fmt_duration_sec(d)))
+                        .unwrap_or_default();
+                    if let Some(sql) = &self.document.sql {
                         self.notice = format!(
-                            "Открыто таблиц SQL — {}. Правки сохраняются при переключении.",
+                            "Открыто таблиц SQL — {}{dur_tail}. Правки сохраняются при переключении.",
                             sql.dump.tables().len()
                         );
                     } else if needs_index {
-                        self.notice =
-                            "Файл открыт. Изменения хранятся в памяти до экспорта.".into();
+                        self.notice = format!(
+                            "Файл открыт{dur_tail}. Изменения хранятся в памяти до экспорта."
+                        );
                         self.queue_job(JobTask::Index {
                             source: opened.source,
                             index: opened.index,
                         });
                     } else {
-                        self.notice =
-                            "Карта строк загружена. Доступна навигация по всему файлу.".into();
+                        self.notice = format!(
+                            "Карта строк загружена ({open_source}){dur_tail}. Доступна навигация по всему файлу."
+                        );
                     }
                 }
                 Ok(ForegroundResult::Page(page)) => {
                     self.page = Some(page);
                 }
-                Ok(ForegroundResult::Edit(mut edit)) => {
-                    if let Some(value) = self.delta.get(edit.row, edit.column) {
-                        edit.value = value.to_owned();
-                    }
-                    self.editor = Some(edit);
-                    self.focus_editor = true;
-                }
+                Ok(ForegroundResult::Cell(loaded)) => self.receive_cell(loaded, ctx),
+                Ok(ForegroundResult::CopyName(text)) => ctx.copy_text(text),
                 Ok(ForegroundResult::Compiled(plan)) => {
                     self.applied_query = None;
                     self.applied_expression = Some(plan);
@@ -790,21 +1213,23 @@ impl ExeditorApp {
                         .set(edit.row, edit.column, &edit.original, edit.value)
                     {
                         Ok(()) => {
-                            self.editor = None;
                             self.notice =
                                 "Правка сохранена в памяти. Ctrl/Cmd+Z — отменить.".into();
                             if let Some(matched) = matched {
                                 self.revise_match(edit.row, matched, ctx);
                             }
+                            self.finish_edit_saved(ctx);
                         }
                         Err(error) => {
                             self.error = Some(format!("{error:#}"));
+                            self.fail_pending_switch();
                         }
                     }
                 }
                 Ok(ForegroundResult::CacheFolder(hot, path)) => {
                     if let Some(path) = path {
                         self.cache.set_folder(hot, path);
+                        self.mark_profile_dirty();
                     }
                 }
                 Ok(ForegroundResult::Destination(Some(destination), filtered)) => {
@@ -829,11 +1254,11 @@ impl ExeditorApp {
                             sorted: self
                                 .sort
                                 .view()
-                                .map(|view| (view.order().clone(), self.index.clone())),
+                                .map(|view| (view.order().clone(), self.document.index.clone())),
                             source,
                             delta: self.delta.snapshot(),
                             query,
-                            header: self.document_header,
+                            header: self.document.header,
                             destination,
                         });
                         self.notice =
@@ -845,7 +1270,9 @@ impl ExeditorApp {
                     self.notice = "Готов к работе".into();
                 }
                 Err(error) => {
+                    self.stats.open_started = None;
                     self.error = Some(format!("{error:#}"));
+                    self.fail_pending_switch();
                     if task.page && self.sort.view().is_some() {
                         self.sort.clear();
                         self.page = None;
@@ -872,35 +1299,108 @@ impl ExeditorApp {
             .is_some_and(|job| job.handle.is_finished())
         {
             let job = self.background.take().unwrap();
+            let elapsed = job.started.elapsed();
+            let dur_s = stats::fmt_duration_sec(elapsed);
             let progress = job.progress();
+            let job_kind = match job.label {
+                "Экспорт" => OpKind::Export,
+                "Поиск" if self.filter => OpKind::Filter,
+                "Поиск" => OpKind::Search,
+                sort::LABEL => OpKind::Sort,
+                _ => OpKind::Index,
+            };
             if let Some(error) = &progress.error {
                 if !job.control.is_cancelled() {
                     self.error = Some(error.clone());
+                    self.stats
+                        .record(job_kind, elapsed, None, "ошибка".into());
+                } else {
+                    self.stats
+                        .record(job_kind, elapsed, None, "отменено".into());
                 }
             } else if !job.control.is_cancelled() {
                 self.notice = match job.label {
                     "Экспорт" => {
-                        "Экспорт завершён. Новый файл сохранён; правки остаются доступны для Undo."
-                            .into()
+                        self.stats.record(
+                            OpKind::Export,
+                            elapsed,
+                            Some(progress.rows),
+                            "экспорт CSV".into(),
+                        );
+                        format!(
+                            "Экспорт завершён ({} строк) за {dur_s}. Новый файл сохранён; правки остаются доступны для Undo.",
+                            number(progress.rows)
+                        )
                     }
                     "Поиск" => {
-                        format!("Поиск завершён: {} совпадений", number(progress.matches))
+                        let (origin, matches) = job
+                            .search
+                            .as_ref()
+                            .map(|s| {
+                                let st = s.lock().unwrap_or_else(|e| e.into_inner());
+                                let header_hit =
+                                    self.document.header && st.bitmap.get(0) == Some(true);
+                                (
+                                    st.origin,
+                                    st.bitmap.count().saturating_sub(u64::from(header_hit)),
+                                )
+                            })
+                            .unwrap_or((exeditor::jobs::SearchOrigin::Source, progress.matches));
+                        let note = self.stats.record_search_origin(origin);
+                        self.stats
+                            .record(job_kind, elapsed, Some(matches), note.into());
+                        let verb = if self.filter { "Фильтр" } else { "Поиск" };
+                        format!("{verb} завершён: {} совпадений за {dur_s}", number(matches))
                     }
-                    sort::LABEL => "Порядок строк обновлён.".into(),
-                    _ => match self
-                        .index
-                        .read()
-                        .unwrap_or_else(|p| p.into_inner())
-                        .navigation()
-                    {
-                        NavigationStatus::DigestHit => {
-                            "Карта строк проверена по содержимому файла.".into()
-                        }
-                        NavigationStatus::Unavailable => {
-                            "Не удалось записать карту строк. Навигация доступна в памяти.".into()
-                        }
-                        _ => "Индекс готов. Доступна навигация по всему файлу.".into(),
-                    },
+                    sort::LABEL => format!("Сортировка завершена за {dur_s}."),
+                    _ => {
+                        let (nav, indexed_rows) = {
+                            let index = self
+                                .document
+                                .index
+                                .read()
+                                .unwrap_or_else(|p| p.into_inner());
+                            (index.navigation(), index.rows())
+                        };
+                        let (note, msg) = match nav {
+                            NavigationStatus::DigestHit => {
+                                self.stats.used_rows_nav = true;
+                                self.stats.nav_hits += 1;
+                                self.stats.cache_hits += 1;
+                                (
+                                    "из rows.nav (хеш)",
+                                    format!("Карта строк проверена по содержимому файла за {dur_s}."),
+                                )
+                            }
+                            NavigationStatus::Unavailable => {
+                                self.stats.nav_misses += 1;
+                                self.stats.cache_misses += 1;
+                                (
+                                    "только память (диск недоступен)",
+                                    format!(
+                                        "Индексация завершена за {dur_s} (в памяти, карту записать не удалось)."
+                                    ),
+                                )
+                            }
+                            _ => {
+                                self.stats.used_rows_nav = true;
+                                self.stats.nav_misses += 1;
+                                self.stats.cache_misses += 1;
+                                (
+                                    "rows.nav построен",
+                                    format!(
+                                        "Индекс готов ({} строк) за {dur_s}. Доступна навигация по всему файлу.",
+                                        number(indexed_rows)
+                                    ),
+                                )
+                            }
+                        };
+                        self.stats.index_elapsed = Some(elapsed);
+                        self.stats.index_source = note.into();
+                        self.stats
+                            .record(OpKind::Index, elapsed, Some(indexed_rows), note.into());
+                        msg
+                    }
                 };
             }
             let joined = job.handle.join().is_ok();
@@ -910,6 +1410,7 @@ impl ExeditorApp {
             if job.label == sort::LABEL && !self.closing {
                 self.finish_sort(
                     joined && progress.error.is_none() && !job.control.is_cancelled(),
+                    elapsed,
                     ctx,
                 );
             }
@@ -941,7 +1442,7 @@ impl ExeditorApp {
                 .page
                 .as_ref()
                 .filter(|p| {
-                    p.filtered && p.start == self.page_start && p.column == self.column_start
+                    p.filtered && p.start == self.page_start && p.columns == self.grid.projection
                 })
                 .map_or(0, |p| p.rows.len());
             if let Some(delay) =
@@ -957,58 +1458,6 @@ impl ExeditorApp {
                 }
             }
         }
-    }
-
-    fn begin_edit(&mut self, row: u64, offset: u64, column: usize, ctx: &egui::Context) {
-        if self.foreground.is_some()
-            || self.editor.is_some()
-            || self.discard.is_some()
-            || self.closing
-        {
-            return;
-        }
-        let Some(source) = self.active_table() else {
-            return;
-        };
-        let wide = column >= COLUMNS
-            || self.page.as_ref().is_some_and(|page| {
-                page.rows.iter().any(|entry| {
-                    entry.number == row
-                        && (entry.column_count > COLUMNS || entry.truncated.iter().any(|&v| v))
-                })
-            });
-        if wide {
-            self.cache.request_rows();
-        }
-        self.spawn_foreground(ctx, move |cancel| {
-            source.validate()?;
-            let mut reader = exeditor::cache::cursor(&source, wide, || {
-                if cancel.load(Ordering::Relaxed) {
-                    bail!("Загрузка отменена");
-                }
-                Ok(())
-            })?;
-            let record = reader
-                .read_at(offset)?
-                .ok_or_else(|| anyhow::anyhow!("Строка больше не существует"))?;
-            let fields = source.decode(record)?;
-            let original = fields
-                .get(column)
-                .ok_or_else(|| anyhow::anyhow!("Ячейка отсутствует в этой строке"))?
-                .clone();
-            if original.len() > MAX_EDIT_BYTES {
-                bail!(
-                    "Ячейка больше 1 МиБ. Просмотр доступен, редактирование ограничено для защиты памяти."
-                );
-            }
-            Ok(ForegroundResult::Edit(EditValue {
-                row,
-                offset,
-                column,
-                value: original.clone(),
-                original,
-            }))
-        });
     }
 
     fn begin_export(&mut self, filtered: bool, ctx: &egui::Context) {
@@ -1043,867 +1492,39 @@ impl ExeditorApp {
                 .map(|s| s.lock().unwrap_or_else(|p| p.into_inner()).bitmap.count())
                 .unwrap_or(0)
         } else {
-            self.index
+            self.document
+                .index
                 .read()
                 .unwrap_or_else(|p| p.into_inner())
                 .rows()
-                .saturating_sub(u64::from(self.document_header))
+                .saturating_sub(u64::from(self.document.header))
         }
-    }
-
-    fn table_picker(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
-        let Some(sql) = self.sql.as_mut() else {
-            return;
-        };
-        let enabled = self.foreground.as_ref().is_none_or(|task| task.page)
-            && self.editor.is_none()
-            && self.discard.is_none()
-            && !self.closing
-            && self
-                .background
-                .as_ref()
-                .is_none_or(|job| job.label != "Экспорт")
-            && !matches!(self.pending_job, Some(JobTask::Export { .. }));
-        let active = sql.active;
-        let mut selected = active;
-        let count = sql.dump.tables().len();
-        let modified = !self.delta.is_empty();
-        ui.add_space(8.0);
-        ui.horizontal(|ui| {
-            ui.label(RichText::new("SQL").strong().color(ACCENT));
-            ui.label(format!("Таблица {} из {count}", active + 1));
-            ui.add_enabled_ui(enabled, |ui| {
-                ui.horizontal(|ui| {
-                    let title = sql.table().name();
-                    let short = if title.chars().count() > 40 {
-                        format!("{}…", title.chars().take(39).collect::<String>())
-                    } else {
-                        title.to_owned()
-                    };
-                    egui::ComboBox::from_id_salt("sql_table")
-                        .width(310.0)
-                        .selected_text(if modified {
-                            format!("● {short}")
-                        } else {
-                            short
-                        })
-                        .show_ui(ui, |ui| {
-                            let filter = sql.find_table.trim().to_lowercase();
-                            let mut any = false;
-                            for (i, table) in sql.dump.tables().iter().enumerate() {
-                                if !filter.is_empty()
-                                    && !table.name().to_lowercase().contains(&filter)
-                                {
-                                    continue;
-                                }
-                                any = true;
-                                let dirty = if i == active { modified } else { sql.dirty(i) };
-                                let marker = if dirty { "● " } else { "" };
-                                let label = format!(
-                                    "{marker}{}  ·  {} строк",
-                                    table.name(),
-                                    number(table.row_count())
-                                );
-                                ui.selectable_value(&mut selected, i, label);
-                            }
-                            if !any {
-                                ui.weak("Нет подходящих таблиц");
-                            }
-                        })
-                        .response
-                        .on_hover_text(title);
-                    if count > 6 {
-                        ui.add(
-                            egui::TextEdit::singleline(&mut sql.find_table)
-                                .hint_text("Фильтр имён таблиц")
-                                .desired_width(165.0),
-                        );
-                    }
-                });
-            });
-            ui.weak(format!("{} столбцов", sql.table().columns().len()));
-        });
-        if selected != active {
-            self.switch_table(selected, ctx);
-        }
-    }
-
-    fn top_bar(&mut self, ctx: &egui::Context) {
-        egui::TopBottomPanel::top("top")
-            .frame(
-                egui::Frame::new()
-                    .fill(Color32::from_rgb(23, 31, 41))
-                    .inner_margin(16.0),
-            )
-            .show(ctx, |ui| {
-                ui.horizontal(|ui| {
-                    ui.label(RichText::new("EXEDITOR").size(22.0).strong().color(ACCENT));
-                    ui.label(
-                        RichText::new("/  LARGE DATA WORKSPACE")
-                            .size(11.0)
-                            .color(MUTED),
-                    );
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui.button("Настройки").clicked() {
-                            self.settings = true;
-                        }
-                        if ui
-                            .add_enabled(
-                                self.foreground.is_none(),
-                                egui::Button::new("Открыть CSV / SQL"),
-                            )
-                            .clicked()
-                        {
-                            self.request_open(None, ctx);
-                        }
-                    });
-                });
-                if let Some(source) = self.source.clone() {
-                    ui.add_space(8.0);
-                    ui.horizontal(|ui| {
-                        ui.label(
-                            RichText::new(
-                                source
-                                    .path
-                                    .file_name()
-                                    .unwrap_or_default()
-                                    .to_string_lossy(),
-                            )
-                            .strong()
-                            .size(17.0),
-                        )
-                        .on_hover_text(source.path.display().to_string());
-                        ui.label(RichText::new(bytes(source.len)).color(MUTED));
-                        let changes = self.total_changes();
-                        if changes > 0 {
-                            ui.label(
-                                RichText::new(format!(
-                                    "● {} правок в памяти",
-                                    number(changes as u64)
-                                ))
-                                .color(ACCENT),
-                            );
-                        }
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            ui.menu_button("Экспорт", |ui| {
-                                if self.sort.view().is_some() {
-                                    if ui
-                                        .add_enabled(
-                                            self.foreground.is_none() && !self.sort_stale(),
-                                            egui::Button::new("Текущее представление по порядку…"),
-                                        )
-                                        .clicked()
-                                    {
-                                        self.begin_export(self.filter, ctx);
-                                        ui.close_menu();
-                                    }
-                                    ui.weak("Сортировка применяется ко всем вариантам экспорта.");
-                                }
-                                if ui
-                                    .add_enabled(
-                                        self.foreground.is_none(),
-                                        egui::Button::new(if self.sql.is_some() {
-                                            "Активная таблица в CSV…"
-                                        } else {
-                                            "Весь файл с правками…"
-                                        }),
-                                    )
-                                    .clicked()
-                                {
-                                    self.begin_export(false, ctx);
-                                    ui.close_menu();
-                                }
-                                if ui
-                                    .add_enabled(
-                                        self.foreground.is_none() && self.search_state.is_some(),
-                                        egui::Button::new("Все строки по фильтру…"),
-                                    )
-                                    .clicked()
-                                {
-                                    self.begin_export(true, ctx);
-                                    ui.close_menu();
-                                }
-                                ui.separator();
-                                ui.label(
-                                    RichText::new("Только в новый файл. Оригинал сохраняется.")
-                                        .small()
-                                        .color(MUTED),
-                                );
-                                ui.label(
-                                    RichText::new(
-                                        "Фильтр проверяется по всем строкам с текущими правками.",
-                                    )
-                                    .small()
-                                    .color(MUTED),
-                                );
-                            });
-                            if ui
-                                .add_enabled(
-                                    self.editor.is_none()
-                                        && self.foreground.is_none()
-                                        && self.delta.can_redo(),
-                                    egui::Button::new("Повторить"),
-                                )
-                                .on_hover_text("Ctrl/Cmd+Shift+Z или Ctrl/Cmd+Y")
-                                .clicked()
-                            {
-                                self.change_history(true, ctx);
-                            }
-                            if ui
-                                .add_enabled(
-                                    self.editor.is_none()
-                                        && self.foreground.is_none()
-                                        && self.delta.can_undo(),
-                                    egui::Button::new("Отменить"),
-                                )
-                                .on_hover_text("Ctrl/Cmd+Z")
-                                .clicked()
-                            {
-                                self.change_history(false, ctx);
-                            }
-                        });
-                    });
-                    self.table_picker(ui, ctx);
-                }
-            });
-    }
-
-    fn sidebar(&mut self, ctx: &egui::Context) {
-        egui::SidePanel::left("sidebar")
-            .exact_width(275.0)
-            .resizable(false)
-            .frame(
-                egui::Frame::new()
-                    .fill(Color32::from_rgb(23, 31, 41))
-                    .inner_margin(18.0),
-            )
-            .show(ctx, |ui| {
-                egui::ScrollArea::vertical()
-                    .id_salt("sidebar_scroll")
-                    .auto_shrink([false, false])
-                    .show(ui, |ui| {
-                        self.search_panel(ui, ctx);
-                        self.sort_panel(ui, ctx);
-                        self.storage_panel(ui);
-                    });
-            });
-    }
-
-    fn storage_panel(&mut self, ui: &mut egui::Ui) {
-        ui.add_space(20.0);
-        ui.separator();
-        ui.add_space(10.0);
-        ui.label(RichText::new("ДИСК И ПАМЯТЬ").small().strong().color(MUTED));
-        ui.add_space(6.0);
-        let old_mode = self.mode;
-        egui::ComboBox::from_id_salt("io_mode")
-            .width(235.0)
-            .selected_text(match self.mode {
-                IoMode::Quiet => "Бережно · 8 МиБ/с",
-                IoMode::Balanced => "Баланс · 40 МиБ/с",
-                IoMode::Fast => "Максимальная скорость",
-            })
-            .show_ui(ui, |ui| {
-                ui.selectable_value(&mut self.mode, IoMode::Quiet, "Бережно · 8 МиБ/с");
-                ui.selectable_value(&mut self.mode, IoMode::Balanced, "Баланс · 40 МиБ/с");
-                ui.selectable_value(&mut self.mode, IoMode::Fast, "Максимальная скорость");
-            });
-        if self.mode != old_mode {
-            if let Some(job) = &self.background {
-                job.control.set_mode(self.mode);
-            }
-        }
-        ui.label(RichText::new("Лимит фонового чтения. Для HDD начните с «Бережно». Процент загрузки диска зависит от ОС и других программ.").small().color(MUTED));
-        ui.add_space(10.0);
-        let (indexed, index_bytes, complete, needs_job) = {
-            let index = self.index.read().unwrap_or_else(|p| p.into_inner());
-            (
-                index.rows(),
-                index.memory_bytes(),
-                index.complete(),
-                index.needs_index_job(),
-            )
-        };
-        let (index_bytes, edits, history) = self.sql.as_ref().map_or(
-            (
-                index_bytes,
-                self.delta.memory_bytes(),
-                self.delta.history_bytes(),
-            ),
-            |sql| {
-                (
-                    sql.index_bytes,
-                    self.delta.memory_bytes() + sql.parked_bytes,
-                    self.delta.history_bytes() + sql.parked_history,
-                )
-            },
-        );
-        egui::Grid::new("memory")
-            .num_columns(2)
-            .spacing([12.0, 7.0])
-            .show(ui, |ui| {
-                ui.label("Индекс");
-                ui.label(bytes(index_bytes as u64));
-                ui.end_row();
-                if let Some(search) = &self.search_state {
-                    let allocated = search
-                        .lock()
-                        .unwrap_or_else(|p| p.into_inner())
-                        .bitmap
-                        .memory_bytes();
-                    ui.label("Совпадения");
-                    ui.label(format!("{} / 64 МиБ", bytes(allocated as u64)));
-                    ui.end_row();
-                }
-                ui.label("Правки");
-                ui.label(format!("{} / 32 МиБ", bytes(edits as u64)));
-                ui.end_row();
-                ui.label("История");
-                ui.label(format!("{} / 16 МиБ", bytes(history as u64)));
-                ui.end_row();
-            });
-        ui.add_space(6.0);
-        ui.label(
-            RichText::new("Это бюджеты структур, не общий RSS. Файловым кешем управляет ОС.")
-                .small()
-                .color(MUTED),
-        );
-        ui.add_space(10.0);
-        self.cache.status(ui);
-        let scope = if self.sql.is_some() {
-            "в таблице"
-        } else if complete {
-            "в файле"
-        } else {
-            "проиндексировано"
-        };
-        ui.label(format!("{} строк {scope}", number(indexed)));
-        if self.background.is_none()
-            && self.pending_job.is_none()
-            && needs_job
-            && ui.button("Продолжить индексирование").clicked()
-        {
-            if let Some(source) = &self.source {
-                self.queue_job(JobTask::Index {
-                    source: source.clone(),
-                    index: self.index.clone(),
-                });
-            }
-        }
-        ui.add_space(15.0);
-        ui.separator();
-        ui.add_space(8.0);
-        ui.label(RichText::new("Двойной щелчок — изменить ячейку\nCtrl/Cmd+Z — отменить\nCtrl/Cmd+S — экспортировать").small().color(MUTED));
-    }
-
-    fn status_bar(&mut self, ctx: &egui::Context) {
-        egui::TopBottomPanel::bottom("status")
-            .frame(
-                egui::Frame::new()
-                    .fill(Color32::from_rgb(23, 31, 41))
-                    .inner_margin(12.0),
-            )
-            .show(ctx, |ui| {
-                if let Some(task) = &self.foreground {
-                    if let Some(opening) = &task.opening {
-                        let total = opening.length.load(Ordering::Relaxed);
-                        if total > 0 {
-                            let scanned = opening.scanned.load(Ordering::Relaxed);
-                            ui.horizontal(|ui| {
-                                ui.spinner();
-                                ui.label(RichText::new("Чтение SQL-дампа").strong().color(ACCENT));
-                                ui.add(
-                                    egui::ProgressBar::new(scanned as f32 / total as f32)
-                                        .desired_width(220.0)
-                                        .show_percentage(),
-                                );
-                                ui.label(format!("{} из {}", bytes(scanned), bytes(total)));
-                                if ui.button("Отменить").clicked() {
-                                    task.cancel.store(true, Ordering::Relaxed);
-                                }
-                            });
-                            return;
-                        }
-                    }
-                }
-                if let Some(job) = &mut self.background {
-                    let progress = job.progress();
-                    let fraction = self.source.as_ref().map_or(0.0, |source| {
-                        if job.label == sort::LABEL {
-                            let rows = self.index.read().unwrap_or_else(|e| e.into_inner()).rows();
-                            let steps = rows
-                                .saturating_mul(2)
-                                .saturating_sub(u64::from(self.document_header));
-                            return (progress.rows + progress.matches) as f32 / steps.max(1) as f32;
-                        }
-                        if let Some(sql) = &self.sql {
-                            let rows = sql.table().row_count().max(1);
-                            return (progress.rows as f64 / rows as f64).min(1.0) as f32;
-                        }
-                        if source.len == 0 {
-                            1.0
-                        } else {
-                            (progress.bytes as f64 / source.len as f64).min(1.0) as f32
-                        }
-                    });
-                    ui.horizontal(|ui| {
-                        ui.label(RichText::new(job.label).strong().color(ACCENT));
-                        ui.add(
-                            egui::ProgressBar::new(fraction)
-                                .desired_width(230.0)
-                                .show_percentage(),
-                        );
-                        if job.label == sort::LABEL {
-                            ui.label(format!(
-                                "Прочитано {} · упорядочено {}",
-                                number(progress.rows),
-                                number(progress.matches),
-                            ));
-                            ui.spinner();
-                        } else {
-                            ui.label(format!(
-                                "{} · {} строк",
-                                bytes(progress.bytes),
-                                number(progress.rows)
-                            ));
-                        }
-                        let paused = job.user_paused;
-                        if ui
-                            .button(if paused {
-                                "Продолжить"
-                            } else {
-                                "Пауза"
-                            })
-                            .clicked()
-                        {
-                            job.user_paused = !paused;
-                            job.control
-                                .set_paused(job.user_paused || self.foreground.is_some());
-                        }
-                        if ui.button("Остановить").clicked() {
-                            job.control.cancel();
-                            if let Some(JobTask::Search { state, .. }) = self.pending_job.take() {
-                                let mut state = state.lock().unwrap_or_else(|p| p.into_inner());
-                                state.progress.done = true;
-                                state.progress.error = Some("Операция отменена".into());
-                            }
-                        }
-                        if self.foreground.is_some() {
-                            ui.spinner();
-                            ui.label("Обновление…");
-                        }
-                    });
-                } else {
-                    ui.horizontal(|ui| {
-                        if self.foreground.is_some() {
-                            ui.spinner();
-                        }
-                        ui.label(RichText::new(&self.notice).small().color(MUTED));
-                    });
-                }
-            });
-    }
-
-    fn table(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
-        let available = self.available_rows();
-        let complete = self
-            .index
-            .read()
-            .unwrap_or_else(|p| p.into_inner())
-            .complete();
-        let mut navigate = false;
-        ui.horizontal(|ui| {
-            ui.label(
-                RichText::new(if self.filter && self.sort.view().is_some() {
-                    "ВЫБОРКА · СОРТИРОВКА"
-                } else if self.sort.view().is_some() {
-                    "СОРТИРОВКА"
-                } else if self.filter {
-                    "РЕЗУЛЬТАТЫ ПОИСКА"
-                } else {
-                    "ТАБЛИЦА"
-                })
-                .small()
-                .strong()
-                .color(MUTED),
-            );
-            ui.label(
-                RichText::new(format!(
-                    "{}{} строк",
-                    number(available),
-                    if !complete && !self.filter { "+" } else { "" }
-                ))
-                .small()
-                .color(MUTED),
-            );
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if ui
-                    .add_enabled(self.column_start > 0, egui::Button::new("< Столбцы"))
-                    .clicked()
-                {
-                    self.column_start = self.column_start.saturating_sub(COLUMNS);
-                    navigate = true;
-                }
-                let cols = self
-                    .page
-                    .as_ref()
-                    .map(|p| p.rows.iter().map(|r| r.column_count).max().unwrap_or(0))
-                    .unwrap_or(0)
-                    .max(self.headings.len());
-                if ui
-                    .add_enabled(
-                        self.column_start + COLUMNS < cols,
-                        egui::Button::new("Столбцы >"),
-                    )
-                    .clicked()
-                {
-                    self.cache.request_rows();
-                    self.column_start += COLUMNS;
-                    navigate = true;
-                }
-                ui.label(
-                    RichText::new(format!(
-                        "{}–{}",
-                        self.column_start + 1,
-                        (self.column_start + COLUMNS).min(cols).max(1)
-                    ))
-                    .small()
-                    .color(MUTED),
-                );
-            });
-        });
-        ui.add_space(8.0);
-        ui.horizontal(|ui| {
-            if ui.add_enabled(self.page_start > 0, egui::Button::new("|<")).on_hover_text("В начало").clicked() { self.page_start = 0; navigate = true; }
-            if ui.add_enabled(self.page_start > 0, egui::Button::new("< Назад")).clicked() { self.page_start = self.page_start.saturating_sub(PAGE_ROWS as u64); navigate = true; }
-            let has_next = self.page_start + (PAGE_ROWS as u64) < available || (!self.filter && self.page.as_ref().is_some_and(|p| !p.eof && p.rows.len() == PAGE_ROWS));
-            if ui.add_enabled(has_next, egui::Button::new("Далее >")).clicked() { self.page_start = self.page_start.saturating_add(PAGE_ROWS as u64); navigate = true; }
-            ui.add_space(8.0); ui.label(if self.filter { "Позиция в выборке" } else { "Строка данных" });
-            let response = ui.add(egui::TextEdit::singleline(&mut self.jump).desired_width(105.0));
-            if ui.button("Перейти").clicked() || (response.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter))) {
-                match self.jump.trim().parse::<u64>() {
-                    Ok(row) if row > 0 && row <= available => { self.page_start = row - 1; navigate = true; }
-                    _ => { self.error = Some(format!("Введите номер от 1 до {}. Дальние строки станут доступны по мере индексирования.", number(available))); }
-                }
-            }
-            if self.foreground.is_some() { ui.spinner(); }
-        });
-        ui.add_space(10.0);
-        if navigate {
-            self.request_page(ctx);
-        }
-        let Some(page) = &self.page else {
-            ui.centered_and_justified(|ui| {
-                ui.spinner();
-            });
-            return;
-        };
-        if page.filtered != self.filter
-            || page.start != self.page_start
-            || page.column != self.column_start
-        {
-            ui.centered_and_justified(|ui| {
-                ui.spinner();
-                ui.label("Загружаем видимые строки…");
-            });
-            return;
-        }
-        if page.rows.is_empty() && (self.sql.is_none() || self.filter) {
-            ui.centered_and_justified(|ui| {
-                ui.label(
-                    RichText::new(if self.filter {
-                        "Совпадений пока нет"
-                    } else {
-                        "В файле нет строк данных"
-                    })
-                    .size(20.0)
-                    .color(MUTED),
-                );
-            });
-            return;
-        }
-        let count = page.rows.len();
-        let start = page.start;
-        let colstart = page.column;
-        let mut edit = None;
-        let row_height = 30.0;
-        let column_width = 170.0;
-        let visible_columns = page
-            .rows
-            .iter()
-            .map(|r| r.column_count)
-            .max()
-            .unwrap_or(0)
-            .max(self.headings.len())
-            .saturating_sub(colstart)
-            .min(COLUMNS);
-        let view_id = self.sql.as_ref().map(|session| session.active);
-        egui::ScrollArea::horizontal().id_salt(("table_horizontal", view_id)).auto_shrink([false, false]).show(ui, |ui| {
-            ui.set_min_width(78.0 + visible_columns as f32 * (column_width + 3.0));
-            ui.horizontal(|ui| {
-                ui.add_sized([72.0, 29.0], egui::Label::new(RichText::new("СТРОКА").small().color(MUTED)));
-                for c in 0..visible_columns {
-                    let col = colstart + c;
-                    let edited_heading = self.document_header.then(|| self.delta.get(0, col)).flatten().map(preview);
-                    let heading = edited_heading.as_ref().map(|v| v.0.as_str()).or_else(|| self.headings.get(col).map(String::as_str)).unwrap_or("");
-                    let label = if heading.is_empty() { format!("Столбец {}", col + 1) } else { format!("{} · {}", col + 1, heading) };
-                    ui.add_sized([column_width, 29.0], egui::Label::new(RichText::new(label).strong().color(ACCENT)).truncate());
-                }
-            });
-            ui.separator();
-            if count == 0 {
-                ui.weak("В таблице нет строк данных");
-            }
-            egui::ScrollArea::vertical().id_salt(("table_vertical", view_id, start, self.filter)).auto_shrink([false, false]).show_rows(ui, row_height, count, |ui, visible| {
-                for position in visible {
-                    let row = &page.rows[position];
-                    let fill = if position % 2 == 0 { Color32::from_rgb(23, 31, 41) } else { Color32::from_rgb(19, 25, 34) };
-                    egui::Frame::new().fill(fill).show(ui, |ui| {
-                        ui.horizontal(|ui| {
-                            ui.spacing_mut().item_spacing.x = 3.0;
-                            ui.add_sized([72.0, row_height], egui::Label::new(RichText::new(number(row.number + 1)).monospace().color(MUTED)));
-                            for c in 0..visible_columns {
-                                let col = colstart + c;
-                                let exists = col < row.column_count;
-                                let changed = self.delta.get(row.number, col);
-                                let changed_preview = changed.map(preview);
-                                let value = changed_preview.as_ref().map(|p| p.0.as_str()).or_else(|| row.cells.get(c).map(String::as_str)).unwrap_or("");
-                                let truncated = changed_preview.as_ref().map(|p| p.1).unwrap_or_else(|| row.truncated.get(c).copied().unwrap_or(false));
-                                let label = if truncated { format!("{value}…") } else { value.to_owned() };
-                                let text = RichText::new(label).color(if changed.is_some() { ACCENT } else { Color32::from_rgb(218, 226, 234) });
-                                let response = ui.add_sized([column_width, row_height], egui::Label::new(text).truncate().sense(egui::Sense::click()));
-                                if truncated { response.clone().on_hover_text("Предпросмотр сокращён. Двойной щелчок открывает полное значение (до 1 МиБ)."); }
-                                if response.double_clicked() && exists { edit = Some((row.number, row.offset, col)); }
-                            }
-                        });
-                    });
-                }
-            });
-        });
-        if let Some((row, offset, column)) = edit {
-            self.begin_edit(row, offset, column, ctx);
-        }
-    }
-
-    fn welcome(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
-        ui.add_space((ui.available_height() * 0.16).max(20.0));
-        ui.vertical_centered(|ui| {
-            ui.label(RichText::new("Большие CSV и SQL-дампы").size(40.0).strong());
-            ui.add_space(12.0);
-            ui.label(
-                RichText::new("Миллионы строк. Только нужные данные в памяти.")
-                    .size(18.0)
-                    .color(MUTED),
-            );
-            ui.add_space(30.0);
-            if ui
-                .add_sized(
-                    [240.0, 48.0],
-                    egui::Button::new(RichText::new("Открыть CSV / SQL").size(18.0).color(ACCENT)),
-                )
-                .clicked()
-            {
-                self.request_open(None, ctx);
-            }
-            ui.add_space(10.0);
-            ui.label(
-                RichText::new("или перетащите файл в окно · Ctrl/Cmd+O")
-                    .small()
-                    .color(MUTED),
-            );
-            ui.add_space(32.0);
-            ui.horizontal(|ui| {
-                let side = (ui.available_width() - 650.0).max(0.0) / 2.0;
-                ui.add_space(side);
-                for (title, detail) in [
-                    (
-                        "01 / ПРОСМОТР",
-                        "Оконное отображение памяти\nи виртуализация таблицы",
-                    ),
-                    (
-                        "02 / ПОИСК",
-                        "Фоновое сканирование\nс паузой и лимитом скорости",
-                    ),
-                    (
-                        "03 / ПРАВКИ",
-                        "Изменения в RAM, Undo/Redo\nи экспорт в новый файл",
-                    ),
-                ] {
-                    egui::Frame::new()
-                        .fill(Color32::from_rgb(26, 34, 44))
-                        .inner_margin(16.0)
-                        .show(ui, |ui| {
-                            ui.set_width(178.0);
-                            ui.label(RichText::new(title).small().strong().color(ACCENT));
-                            ui.add_space(8.0);
-                            ui.label(RichText::new(detail).small().color(MUTED));
-                        });
-                }
-            });
-            ui.add_space(28.0);
-            ui.label(
-                RichText::new("Выберите кодировку файла. Разделитель и заголовок относятся к CSV.")
-                    .small()
-                    .color(MUTED),
-            );
-            if ui.button("Параметры открытия").clicked() {
-                self.settings = true;
-            }
-        });
     }
 
     fn dialogs(&mut self, ctx: &egui::Context) {
-        if self.settings {
-            let mut open = true;
-            let mut pick = None;
-            egui::Window::new("Открытие CSV и SQL").open(&mut open).resizable(false).collapsible(false).default_width(450.0).show(ctx, |ui| {
-                ui.label("Для SQL выберите кодировку. Имена столбцов читаются из дампа.");
-                ui.add_space(10.0);
-                egui::Grid::new("csv_settings").num_columns(2).spacing([24.0, 12.0]).show(ui, |ui| {
-                    ui.label("Разделитель CSV");
-                    egui::ComboBox::from_id_salt("delimiter").selected_text(match self.delimiter { b';' => "Точка с запятой ;", b'\t' => "Табуляция", b'|' => "Вертикальная черта |", _ => "Запятая ," }).show_ui(ui, |ui| {
-                        ui.selectable_value(&mut self.delimiter, b',', "Запятая ,");
-                        ui.selectable_value(&mut self.delimiter, b';', "Точка с запятой ;");
-                        ui.selectable_value(&mut self.delimiter, b'\t', "Табуляция (TSV)");
-                        ui.selectable_value(&mut self.delimiter, b'|', "Вертикальная черта |");
-                    }); ui.end_row();
-                    ui.label("Кодировка");
-                    egui::ComboBox::from_id_salt("encoding").selected_text(match self.encoding { Encoding::Utf8 => "UTF-8", Encoding::Windows1251 => "Windows-1251" }).show_ui(ui, |ui| {
-                        if ui.selectable_label(matches!(self.encoding, Encoding::Utf8), "UTF-8").clicked() { self.encoding = Encoding::Utf8; }
-                        if ui.selectable_label(matches!(self.encoding, Encoding::Windows1251), "Windows-1251").clicked() { self.encoding = Encoding::Windows1251; }
-                    }); ui.end_row();
-                    ui.label("Заголовок CSV"); ui.checkbox(&mut self.header, "Первая строка — названия столбцов"); ui.end_row();
-                });
-                ui.add_space(12.0);
-                ui.label(RichText::new("Кавычки, экранированные кавычки и переносы строк внутри ячеек поддерживаются. Лимит записи: 8 МиБ; столбцов: 4096.").color(MUTED));
-                ui.add_space(10.0);
-                ui.label(RichText::new("Не изменяйте и не обрезайте открытый файл другой программой. Редактор сохраняет изменения через экспорт в новый файл.").color(MUTED));
-                ui.add_enabled_ui(self.foreground.is_none(), |ui| {
-                    pick = self.cache.settings(ui);
-                });
-            });
-            if let Some(hot) = pick {
-                self.pick_cache_folder(ctx, hot);
-            }
-            self.settings = open;
-        }
-        let mut validate = None;
-        if let Some(edit) = &mut self.editor {
-            let mut open = true;
-            let mut save = false;
-            let mut cancel = false;
-            egui::Window::new(format!(
-                "Строка {} · столбец {}",
-                number(edit.row + 1),
-                edit.column + 1
-            ))
-            .open(&mut open)
-            .collapsible(false)
-            .default_width(620.0)
-            .show(ctx, |ui| {
-                ui.label(
-                    RichText::new("Полное значение ячейки")
-                        .strong()
-                        .color(ACCENT),
-                );
-                ui.label(
-                    RichText::new("Переносы строк допустимы. Ctrl/Cmd+Enter — применить.")
-                        .small()
-                        .color(MUTED),
-                );
-                egui::ScrollArea::vertical()
-                    .max_height(300.0)
-                    .show(ui, |ui| {
-                        let response = ui.add_enabled(
-                            self.foreground.is_none(),
-                            egui::TextEdit::multiline(&mut edit.value)
-                                .desired_width(f32::INFINITY)
-                                .desired_rows(10)
-                                .char_limit(MAX_EDIT_BYTES)
-                                .font(egui::TextStyle::Monospace),
-                        );
-                        if self.focus_editor {
-                            response.request_focus();
-                            self.focus_editor = false;
-                        }
-                    });
-                ui.label(
-                    RichText::new(format!("{} / 1 МиБ", bytes(edit.value.len() as u64)))
-                        .small()
-                        .color(MUTED),
-                );
-                ui.horizontal(|ui| {
-                    save = ui
-                        .add_enabled(
-                            self.foreground.is_none() && edit.value.len() <= MAX_EDIT_BYTES,
-                            egui::Button::new(RichText::new("Применить").color(ACCENT)),
-                        )
-                        .clicked();
-                    cancel = ui
-                        .add_enabled(self.foreground.is_none(), egui::Button::new("Отмена"))
-                        .clicked();
-                });
-                if self.foreground.is_some() {
-                    ui.spinner();
-                    ui.label("Проверяем размер и кодировку всей строки…");
-                }
-                if self.foreground.is_none()
-                    && ui.input(|i| i.modifiers.command && i.key_pressed(egui::Key::Enter))
-                {
-                    save = true;
-                }
-                if self.foreground.is_none() && ui.input(|i| i.key_pressed(egui::Key::Escape)) {
-                    cancel = true;
-                }
-            });
-            if save {
-                if edit.value.len() > MAX_EDIT_BYTES {
-                    self.error = Some("Лимит значения ячейки — 1 МиБ".into());
-                } else {
-                    validate = Some(edit.clone());
-                }
-            } else if self.foreground.is_none() && (cancel || !open) {
-                self.editor = None;
-            }
-        }
-        if let Some((edit, source)) =
-            validate.and_then(|edit| self.active_table().map(|source| (edit, source)))
-        {
-            let delta = self.delta.snapshot_row(edit.row);
-            let filter = self.active_filter();
-            self.spawn_foreground(ctx, move |_| {
-                // Removing the final edit restores the exact original spelling,
-                // including optional CSV quotes that an encoder would omit.
-                let restored = edit.value == edit.original
-                    && delta.keys().all(|&key| key == (edit.row, edit.column));
-                let (edit, fields) = validate_edit(source.clone(), delta, edit)?;
-                let matched = match filter {
-                    Some(plan) if restored && plan.needs_record() => {
-                        let mut reader = source.cursor();
-                        let record = reader
-                            .read_at(edit.offset)?
-                            .ok_or_else(|| anyhow::anyhow!("Строка больше не существует"))?;
-                        Some(plan.matches_record(source.as_ref(), record, &fields, false)?)
-                    }
-                    Some(plan) => Some(plan.matches_edited(source.as_ref(), &fields)?),
-                    None => None,
-                };
-                Ok(ForegroundResult::ValidatedEdit(edit, matched))
-            });
-        }
+        self.settings_window(ctx);
+        self.editor_dialog(ctx);
+        self.panel_windows(ctx);
         if self.discard.is_some() {
+            let mut export_first = false;
             let mut discard = false;
             let mut cancel = false;
-            egui::Window::new("Есть изменения в памяти")
+            let is_reopen = matches!(self.discard, Some(DiscardAction::Reopen(_)));
+            let can_exp = self.document.source.is_some()
+                && self.foreground.is_none()
+                && self.editor.is_none()
+                && !self.sort_stale()
+                && !self.closing;
+            egui::Window::new("Есть несохранённые правки")
                 .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
                 .collapsible(false)
                 .resizable(false)
                 .show(ctx, |ui| {
                     ui.label(format!(
-                        "{} изменённых ячеек. Оригинальный файл не изменён.",
+                        "{} изменённых ячеек в памяти. Исходный файл не изменён.",
                         self.total_changes()
                     ));
-                    ui.label(if self.sql.is_some() {
+                    ui.label(if self.document.sql.is_some() {
                         "Экспортируйте каждую изменённую таблицу в отдельный CSV."
                     } else {
                         "Экспортируйте файл, если хотите сохранить эти правки."
@@ -1913,17 +1534,34 @@ impl ExeditorApp {
                     }
                     ui.add_space(8.0);
                     ui.horizontal(|ui| {
-                        cancel = ui.button("Вернуться к таблице").clicked();
-                        discard = ui.button("Продолжить без сохранения").clicked();
+                        if ui
+                            .add_enabled(can_exp, egui::Button::new("Экспортировать"))
+                            .clicked()
+                        {
+                            export_first = true;
+                        }
+                        discard = ui
+                            .button(if is_reopen {
+                                "Отбросить и переключить"
+                            } else {
+                                "Продолжить без сохранения"
+                            })
+                            .clicked();
+                        cancel = ui.button("Отмена").clicked();
                     });
                 });
-            if cancel {
+            if export_first {
                 self.discard = None;
-            }
-            if discard {
+                self.begin_export(self.filter, ctx);
+            } else if cancel {
+                self.discard = None;
+            } else if discard {
                 match self.discard.take().unwrap() {
-                    DiscardAction::Open => self.open_now(None, ctx),
-                    DiscardAction::Path(path) => self.open_now(Some(path), ctx),
+                    DiscardAction::Open => self.pick_file_dialog(false, ctx),
+                    DiscardAction::OpenDirect => self.pick_file_dialog(true, ctx),
+                    DiscardAction::Import(path) => self.begin_import(path, ctx),
+                    DiscardAction::OpenLast(path) => self.open_with_last_settings(&path, ctx),
+                    DiscardAction::Reopen(params) => self.execute_reopen(params, ctx),
                     DiscardAction::Exit => {
                         self.allow_close = true;
                         self.closing = true;
@@ -1948,61 +1586,16 @@ impl ExeditorApp {
             }
         }
     }
-
-    fn shortcuts(&mut self, ctx: &egui::Context) {
-        if self.foreground.is_some()
-            || self.editor.is_some()
-            || self.discard.is_some()
-            || self.closing
-        {
-            return;
-        }
-        let (open, search, save, undo, redo, previous, next) = ctx.input(|i| {
-            let command = i.modifiers.command;
-            (
-                command && i.key_pressed(egui::Key::O),
-                command && i.key_pressed(egui::Key::F),
-                command && i.key_pressed(egui::Key::S),
-                command && !i.modifiers.shift && i.key_pressed(egui::Key::Z),
-                command
-                    && (i.key_pressed(egui::Key::Y)
-                        || (i.modifiers.shift && i.key_pressed(egui::Key::Z))),
-                i.key_pressed(egui::Key::PageUp),
-                i.key_pressed(egui::Key::PageDown),
-            )
-        });
-        if open {
-            self.request_open(None, ctx);
-        }
-        if search {
-            ctx.memory_mut(|m| m.request_focus(egui::Id::new("search_field")));
-        }
-        if save && self.source.is_some() {
-            self.begin_export(self.sort.view().is_some() && self.filter, ctx);
-        }
-        if !ctx.wants_keyboard_input() {
-            if undo {
-                self.change_history(false, ctx);
-            }
-            if redo {
-                self.change_history(true, ctx);
-            }
-            if previous && self.page_start > 0 {
-                self.page_start = self.page_start.saturating_sub(PAGE_ROWS as u64);
-                self.request_page(ctx);
-            }
-            if next && self.page_start + (PAGE_ROWS as u64) < self.available_rows() {
-                self.page_start += PAGE_ROWS as u64;
-                self.request_page(ctx);
-            }
-        }
-    }
 }
 
 impl eframe::App for ExeditorApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.poll(ctx);
         self.poll_cache(ctx);
+        self.poll_settings();
+        if let Some(import) = &mut self.import {
+            import.poll(ctx);
+        }
         if let Some(path) = self.startup_path.take() {
             self.request_open(Some(path), ctx);
         }
@@ -2028,12 +1621,16 @@ impl eframe::App for ExeditorApp {
             } else {
                 self.allow_close = true;
                 self.closing = true;
+                if self.profile_dirty {
+                    self.save_active_profile();
+                }
                 if self.background.is_some() || self.foreground.is_some() || self.cache.active() {
                     ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
                 }
             }
         }
         if self.closing {
+            self.import = None;
             self.cache.cancel();
             self.pending_job = None;
             self.pending_page = false;
@@ -2049,29 +1646,49 @@ impl eframe::App for ExeditorApp {
             }
             self.notice = "Завершение фоновых операций…".into();
         }
+        if !self.closing && self.import.is_none() {
+            self.follow_match(ctx);
+            self.load_selected_cell(ctx);
+        }
         self.shortcuts(ctx);
         self.top_bar(ctx);
-        self.status_bar(ctx);
-        if self.source.is_some() {
-            self.sidebar(ctx);
+        if self.import.is_none() {
+            self.status_bar(ctx);
         }
+        let mut import_action = ImportAction::None;
         egui::CentralPanel::default()
-            .frame(
-                egui::Frame::new()
-                    .fill(Color32::from_rgb(19, 25, 34))
-                    .inner_margin(18.0),
-            )
+            .frame(egui::Frame::new().fill(if self.import.is_some() {
+                theme::PAPER
+            } else {
+                theme::GRID
+            }))
             .show(ctx, |ui| {
-                if self.source.is_some() {
+                if let Some(import) = &mut self.import {
+                    import_action = import.show(ui, ctx);
+                } else if self.document.source.is_some() {
                     self.table(ui, ctx);
                 } else {
                     self.welcome(ui, ctx);
                 }
             });
+        match import_action {
+            ImportAction::None => {}
+            ImportAction::Cancel => {
+                self.import = None;
+                self.notice = "Импорт отменён".into();
+            }
+            ImportAction::Open(config) => {
+                self.apply_import_config(config, ctx);
+            }
+        }
         self.dialogs(ctx);
+        if self.profile_dirty && !self.closing {
+            self.save_active_profile();
+        }
         if self.background.is_some()
             || self.foreground.is_some()
             || self.cache.active()
+            || self.import.as_ref().is_some_and(ImportSession::is_busy)
             || self.sort_stale()
             || self.closing
         {
@@ -2082,6 +1699,10 @@ impl eframe::App for ExeditorApp {
 
 impl Drop for ExeditorApp {
     fn drop(&mut self) {
+        self.import = None;
+        if self.profile_dirty {
+            self.save_active_profile();
+        }
         self.cache.cancel();
         if let Some(job) = &self.background {
             job.control.cancel();
@@ -2728,5 +2349,802 @@ mod tests {
         save(&mut app, "foo");
         assert!(app.delta.is_empty());
         assert_eq!(state.lock().unwrap().bitmap.get(0), Some(true));
+    }
+
+    fn stage7_open(path: PathBuf, encoding: Encoding) -> (egui::Context, ExeditorApp) {
+        let ctx = egui::Context::default();
+        let mut app = ExeditorApp::new(&eframe::CreationContext::_new_kittest(ctx.clone()), None);
+        app.header = false;
+        app.encoding = encoding;
+        app.mode = IoMode::Fast;
+        app.request_open(Some(path), &ctx);
+        poll_until_idle(&mut app, &ctx);
+        assert!(app.error.is_none(), "{:?}", app.error);
+        (ctx, app)
+    }
+
+    fn stage7_frame(
+        ctx: &egui::Context,
+        events: Vec<egui::Event>,
+        modifiers: egui::Modifiers,
+        run: impl FnMut(&egui::Context),
+    ) -> egui::FullOutput {
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(940.0, 620.0),
+            )),
+            events,
+            modifiers,
+            ..Default::default()
+        };
+        ctx.run(input, run)
+    }
+
+    fn stage7_grid(app: &mut ExeditorApp, ctx: &egui::Context, events: Vec<egui::Event>) {
+        let _ = stage7_frame(ctx, events, egui::Modifiers::NONE, |ctx| {
+            egui::CentralPanel::default()
+                .frame(egui::Frame::NONE)
+                .show(ctx, |ui| app.table(ui, ctx));
+        });
+    }
+
+    fn stage7_click_grid(app: &mut ExeditorApp, ctx: &egui::Context, pos: egui::Pos2) {
+        stage7_grid(app, ctx, Vec::new());
+        for pressed in [true, false] {
+            stage7_grid(
+                app,
+                ctx,
+                vec![
+                    egui::Event::PointerMoved(pos),
+                    egui::Event::PointerButton {
+                        pos,
+                        button: egui::PointerButton::Primary,
+                        pressed,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+            );
+        }
+    }
+
+    fn stage7_key(
+        app: &mut ExeditorApp,
+        ctx: &egui::Context,
+        key: egui::Key,
+        modifiers: egui::Modifiers,
+    ) {
+        let _ = stage7_frame(
+            ctx,
+            vec![egui::Event::Key {
+                key,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers,
+            }],
+            modifiers,
+            |ctx| app.shortcuts(ctx),
+        );
+    }
+
+    #[test]
+    fn header_click_sets_only_the_next_ctrl_f_scope_and_cell_or_escape_clears_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("scope.csv");
+        std::fs::write(&path, b"left,needle,other\nright,other,needle\n").unwrap();
+        let (ctx, mut app) = stage7_open(path, Encoding::Utf8);
+        stage7_grid(&mut app, &ctx, Vec::new());
+        let old = Arc::<Mutex<SearchState>>::default();
+        let control = Arc::new(JobControl::new(IoMode::Fast));
+        control.set_paused(true);
+        let handle = thread::spawn({
+            let source = app.document.source.clone().unwrap();
+            let index = app.document.index.clone();
+            let state = old.clone();
+            let control = control.clone();
+            move || {
+                jobs::run_search(
+                    source,
+                    index,
+                    Default::default(),
+                    SearchQuery {
+                        text: "needle".into(),
+                        column: None,
+                        case_sensitive: true,
+                    },
+                    0,
+                    control,
+                    state,
+                )
+                .unwrap()
+            }
+        });
+        app.search_state = Some(old.clone());
+        app.background = Some(Background {
+            handle,
+            control: control.clone(),
+            progress: Arc::default(),
+            search: Some(old.clone()),
+            label: "Поиск",
+            user_paused: true,
+        });
+        stage7_click_grid(&mut app, &ctx, egui::pos2(315.0, 12.0));
+        assert_eq!(app.grid.selected_col, Some(1));
+        assert!(Arc::ptr_eq(app.search_state.as_ref().unwrap(), &old));
+        assert!(!control.is_cancelled());
+        assert!(!old.lock().unwrap().progress.done);
+        assert!(app.pending_job.is_none());
+        stage7_key(&mut app, &ctx, egui::Key::F, egui::Modifiers::COMMAND);
+        assert!(app.quick.focus);
+        assert_eq!(app.grid.selected_col, Some(1));
+        app.background.as_mut().unwrap().user_paused = false;
+        control.set_paused(false);
+        poll_until_idle(&mut app, &ctx);
+        assert_eq!(old.lock().unwrap().bitmap.count(), 2);
+
+        app.quick.text = "needle".into();
+        app.quick_query(true, &ctx);
+        poll_until_idle(&mut app, &ctx);
+        let scoped = app.search_state.as_ref().unwrap().clone();
+        assert_eq!(scoped.lock().unwrap().bitmap.select(0), Some(0));
+        assert_eq!(scoped.lock().unwrap().bitmap.count(), 1);
+        stage7_key(&mut app, &ctx, egui::Key::Escape, egui::Modifiers::NONE);
+        assert_eq!(app.grid.selected_col, None);
+        assert!(Arc::ptr_eq(app.search_state.as_ref().unwrap(), &scoped));
+        stage7_click_grid(&mut app, &ctx, egui::pos2(315.0, 12.0));
+        assert_eq!(app.grid.selected_col, Some(1));
+        stage7_click_grid(&mut app, &ctx, egui::pos2(315.0, 37.0));
+        assert_eq!(app.grid.selected_col, None);
+        assert_eq!(app.cell.target.unwrap().column, 1);
+        app.quick_query(true, &ctx);
+        poll_until_idle(&mut app, &ctx);
+        assert_eq!(
+            app.search_state
+                .as_ref()
+                .unwrap()
+                .lock()
+                .unwrap()
+                .bitmap
+                .count(),
+            2
+        );
+    }
+
+    #[test]
+    fn hidden_columns_keep_search_sort_edits_and_export_in_source_coordinates() {
+        use exeditor::filter::Operator;
+        use exeditor::sort::{Comparison, Direction};
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("coordinates.csv");
+        std::fs::write(&path, b"a,left,20,yes\nb,right,10,no\nc,other,30,yes\n").unwrap();
+        let (ctx, mut app) = stage7_open(path, Encoding::Utf8);
+        stage7_grid(&mut app, &ctx, Vec::new());
+        app.grid.columns[0].hidden = true;
+        app.grid.columns[1].hidden = true;
+        app.grid.columns[3].align = egui::Align::Max;
+        app.grid.rebuild();
+        assert_eq!(app.grid.visible, [2, 3]);
+        app.grid.projection = vec![2, 3];
+        app.request_page(&ctx);
+        poll_until_idle(&mut app, &ctx);
+        assert_eq!(app.page.as_ref().unwrap().columns, [2, 3]);
+        assert_eq!(app.page.as_ref().unwrap().rows[0].cells, ["20", "yes"]);
+        stage7_click_grid(&mut app, &ctx, egui::pos2(315.0, 12.0));
+        assert_eq!(app.grid.selected_col, Some(3));
+        app.quick.text = "yes".into();
+        app.quick_query(true, &ctx);
+        poll_until_idle(&mut app, &ctx);
+        app.quick_sort(2, Comparison::Number, Direction::Asc, &ctx);
+        poll_until_idle(&mut app, &ctx);
+        let base = app.sort.view().unwrap().order().clone();
+        assert_eq!(base.spec().keys[0].column, 2);
+        let row = &app.page.as_ref().unwrap().rows[1];
+        let target = cell_bar::Target {
+            row: row.number,
+            offset: row.offset,
+            column: 2,
+        };
+        assert_eq!(target.row, 2);
+        app.select_cell(target, "30", false, true, &ctx);
+        app.grid.columns[2].hidden = true;
+        app.grid.rebuild();
+        app.editor.as_mut().unwrap().value = "5".into();
+        assert!(app.delta.is_empty());
+        let m = egui::Modifiers::COMMAND;
+        let _ = stage7_frame(
+            &ctx,
+            vec![egui::Event::Key {
+                key: egui::Key::Enter,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: m,
+            }],
+            m,
+            |ctx| app.dialogs(ctx),
+        );
+        poll_until_idle(&mut app, &ctx);
+        assert_eq!(app.delta.get(2, 2), Some("5"));
+        assert_eq!(app.delta.get(2, 0), None);
+        assert_eq!(app.page.as_ref().unwrap().rows[0].number, 2);
+        assert!(Arc::ptr_eq(app.sort.view().unwrap().order(), &base));
+
+        app.grid.selected_col = Some(3);
+        app.pending_filter = Some(vec![vec![Condition {
+            columns: vec![2],
+            operator: Operator::Equals,
+            value: "5".into(),
+            case_sensitive: true,
+        }]]);
+        app.prepare_search(&ctx);
+        poll_until_idle(&mut app, &ctx);
+        assert_eq!(app.available_rows(), 1);
+        app.change_history(false, &ctx);
+        poll_until_idle(&mut app, &ctx);
+        assert!(app.delta.is_empty());
+        assert_eq!(app.available_rows(), 0);
+        app.change_history(true, &ctx);
+        poll_until_idle(&mut app, &ctx);
+        assert_eq!(app.available_rows(), 1);
+        assert_eq!(app.page.as_ref().unwrap().rows[0].number, 2);
+        assert!(Arc::ptr_eq(app.sort.view().unwrap().order(), &base));
+        let output = dir.path().join("output.csv");
+        app.spawn_foreground(&ctx, {
+            let output = output.clone();
+            move |_| Ok(ForegroundResult::Destination(Some(output), true))
+        });
+        poll_until_idle(&mut app, &ctx);
+        assert_eq!(std::fs::read(output).unwrap(), b"c,other,5,yes\n");
+        assert!(app.error.is_none(), "{:?}", app.error);
+    }
+
+    fn stage7_text_position(
+        shapes: &[egui::epaint::ClippedShape],
+        label: &str,
+    ) -> Option<egui::Pos2> {
+        fn find(shape: &egui::Shape, label: &str) -> Option<egui::Pos2> {
+            match shape {
+                egui::Shape::Text(text) if text.galley.text() == label => {
+                    Some(text.pos + text.galley.size() * 0.5)
+                }
+                egui::Shape::Vec(shapes) => shapes.iter().find_map(|shape| find(shape, label)),
+                _ => None,
+            }
+        }
+        shapes.iter().find_map(|shape| {
+            find(&shape.shape, label).filter(|pos| shape.clip_rect.contains(*pos))
+        })
+    }
+
+    fn stage7_pointer(
+        pos: egui::Pos2,
+        button: egui::PointerButton,
+        pressed: bool,
+    ) -> Vec<egui::Event> {
+        vec![
+            egui::Event::PointerMoved(pos),
+            egui::Event::PointerButton {
+                pos,
+                button,
+                pressed,
+                modifiers: egui::Modifiers::NONE,
+            },
+        ]
+    }
+
+    fn stage7_click_label(
+        ctx: &egui::Context,
+        label: &str,
+        mut paint: impl FnMut(&egui::Context),
+    ) -> egui::FullOutput {
+        let _ = stage7_frame(ctx, Vec::new(), egui::Modifiers::NONE, &mut paint);
+        let frame = stage7_frame(ctx, Vec::new(), egui::Modifiers::NONE, &mut paint);
+        let pos = stage7_text_position(&frame.shapes, label).unwrap_or_else(|| {
+            panic!(
+                "missing visible label {label:?}; painted: {:?}",
+                frame
+                    .shapes
+                    .iter()
+                    .filter_map(|s| if let egui::Shape::Text(t) = &s.shape {
+                        Some((t.galley.text(), t.pos, s.clip_rect))
+                    } else {
+                        None
+                    })
+                    .collect::<Vec<_>>()
+            )
+        });
+        let _ = stage7_frame(
+            ctx,
+            stage7_pointer(pos, egui::PointerButton::Primary, true),
+            egui::Modifiers::NONE,
+            &mut paint,
+        );
+        stage7_frame(
+            ctx,
+            stage7_pointer(pos, egui::PointerButton::Primary, false),
+            egui::Modifiers::NONE,
+            paint,
+        )
+    }
+
+    fn stage7_search_bar(app: &mut ExeditorApp, ctx: &egui::Context) {
+        egui::CentralPanel::default().show(ctx, |ui| {
+            ui.horizontal(|ui| app.search_bar(ui, ctx));
+        });
+    }
+
+    fn stage7_hits(app: &ExeditorApp) -> Vec<u64> {
+        let state = app.search_state.as_ref().unwrap().lock().unwrap();
+        (0..state.bitmap.count())
+            .map(|i| state.bitmap.select(i).unwrap())
+            .collect()
+    }
+
+    #[test]
+    fn quick_search_widgets_submit_scoped_regex_and_keep_manual_groups_independent() {
+        use exeditor::filter::Operator;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("quick.csv");
+        std::fs::write(&path, "ПРИВЕТ,x\nпривет,y\nother,привет\n").unwrap();
+        let (ctx, mut app) = stage7_open(path, Encoding::Utf8);
+        app.grid.selected_col = Some(0);
+        app.quick.text = "^привет$".into();
+        let _ = stage7_click_label(&ctx, "Regex", |ctx| stage7_search_bar(&mut app, ctx));
+        stage7_key(&mut app, &ctx, egui::Key::F, egui::Modifiers::COMMAND);
+        let _ = stage7_frame(&ctx, Vec::new(), egui::Modifiers::NONE, |ctx| {
+            stage7_search_bar(&mut app, ctx)
+        });
+        assert!(ctx.memory(|m| m.has_focus(egui::Id::new("search_field"))));
+        let _ = stage7_frame(
+            &ctx,
+            vec![egui::Event::Key {
+                key: egui::Key::Enter,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+            egui::Modifiers::NONE,
+            |ctx| stage7_search_bar(&mut app, ctx),
+        );
+        poll_until_idle(&mut app, &ctx);
+        assert_eq!(stage7_hits(&app), [0, 1]);
+        assert!(!app.filter);
+        let _ = stage7_click_label(&ctx, "Aa", |ctx| stage7_search_bar(&mut app, ctx));
+        let _ = stage7_click_label(&ctx, "Фильтр", |ctx| stage7_search_bar(&mut app, ctx));
+        poll_until_idle(&mut app, &ctx);
+        assert_eq!(stage7_hits(&app), [1]);
+        assert!(app.filter);
+
+        let prior = app.search_state.clone().unwrap();
+        app.quick.text = "(".into();
+        let _ = stage7_click_label(&ctx, "Фильтр", |ctx| stage7_search_bar(&mut app, ctx));
+        poll_until_idle(&mut app, &ctx);
+        assert!(app.error.take().is_some(), "invalid regex was accepted");
+        assert!(Arc::ptr_eq(app.search_state.as_ref().unwrap(), &prior));
+        assert_eq!(stage7_hits(&app), [1]);
+        let condition = |column, value: &str| Condition {
+            columns: vec![column],
+            operator: Operator::Equals,
+            value: value.into(),
+            case_sensitive: true,
+        };
+        app.submit_query(
+            vec![
+                vec![condition(1, "x"), condition(0, "ПРИВЕТ")],
+                vec![condition(1, "привет")],
+            ],
+            true,
+            &ctx,
+        );
+        poll_until_idle(&mut app, &ctx);
+        assert_eq!(stage7_hits(&app), [0, 2]);
+        assert_eq!(app.grid.selected_col, Some(0));
+        let _ = stage7_click_label(&ctx, "Стлб: Столбец 1  ×", |ctx| {
+            stage7_search_bar(&mut app, ctx)
+        });
+        assert_eq!(app.grid.selected_col, None);
+        assert_eq!(stage7_hits(&app), [0, 2]);
+        let _ = stage7_click_label(&ctx, "Сброс", |ctx| stage7_search_bar(&mut app, ctx));
+        assert!(app.search_state.is_none());
+        assert!(!app.filter);
+        let _ = stage7_click_label(&ctx, "Ячейка", |ctx| stage7_search_bar(&mut app, ctx));
+        app.quick.text = "привет,y".into();
+        let _ = stage7_click_label(&ctx, "Фильтр", |ctx| stage7_search_bar(&mut app, ctx));
+        poll_until_idle(&mut app, &ctx);
+        assert_eq!(stage7_hits(&app), [1]);
+    }
+
+    #[test]
+    fn virtualized_wide_csv_drags_both_scrollbars_and_pages_without_renumbering_ragged_rows() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("wide.csv");
+        let wide = (0..4096)
+            .map(|id| format!("v{id}"))
+            .collect::<Vec<_>>()
+            .join(",");
+        std::fs::write(
+            &path,
+            format!("{wide}\nshort,ragged\n{}", "short,row\n".repeat(398)),
+        )
+        .unwrap();
+        let (ctx, mut app) = stage7_open(path, Encoding::Utf8);
+        stage7_grid(&mut app, &ctx, Vec::new());
+        assert_eq!(app.grid.columns.len(), 4096);
+        let drag = |app: &mut ExeditorApp, from, to| {
+            stage7_grid(
+                app,
+                &ctx,
+                stage7_pointer(from, egui::PointerButton::Primary, true),
+            );
+            stage7_grid(app, &ctx, vec![egui::Event::PointerMoved(to)]);
+            stage7_grid(
+                app,
+                &ctx,
+                stage7_pointer(to, egui::PointerButton::Primary, false),
+            );
+            poll_until_idle(app, &ctx);
+        };
+        drag(&mut app, egui::pos2(110.0, 612.0), egui::pos2(924.0, 612.0));
+        assert!(app.grid.x > 700_000.0);
+        let page = app.page.as_ref().unwrap();
+        let last = page.columns.binary_search(&4095).unwrap();
+        assert_eq!(page.rows[0].cells[last], "v4095");
+        assert_eq!(page.rows[1].column_count, 2);
+        assert!(page.rows[1].cells.is_empty());
+        drag(&mut app, egui::pos2(918.0, 612.0), egui::pos2(106.0, 612.0));
+        assert_eq!(app.grid.x, 0.0);
+        let page = app.page.as_ref().unwrap();
+        assert_eq!(page.columns[0], 0);
+        assert_eq!(page.rows[1].cells, ["short", "ragged"]);
+        drag(&mut app, egui::pos2(932.0, 32.0), egui::pos2(932.0, 604.0));
+        assert_eq!(app.grid.top, 400 - app.grid.height as u64);
+        assert_eq!(app.page.as_ref().unwrap().rows.last().unwrap().number, 399);
+        drag(&mut app, egui::pos2(932.0, 598.0), egui::pos2(932.0, 26.0));
+        assert_eq!(app.grid.top, 0);
+        for rank in [127, 128, 129] {
+            app.navigate(rank, &ctx);
+            poll_until_idle(&mut app, &ctx);
+            let page = app.page.as_ref().unwrap();
+            assert_eq!(page.rows[(rank - page.start) as usize].number, rank);
+            assert_eq!(app.grid.top, rank);
+        }
+        let step = (app.grid.height - 1) as u64;
+        stage7_key(&mut app, &ctx, egui::Key::PageDown, egui::Modifiers::NONE);
+        poll_until_idle(&mut app, &ctx);
+        assert_eq!(app.grid.top, 129 + step);
+        stage7_key(&mut app, &ctx, egui::Key::PageUp, egui::Modifiers::NONE);
+        poll_until_idle(&mut app, &ctx);
+        assert_eq!(app.grid.top, 129);
+    }
+
+    #[test]
+    fn sql_tabs_reset_viewport_widths_alignment_and_selection_at_each_scale() {
+        use std::fmt::Write as _;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("wide.sql");
+        let mut sql = String::new();
+        for (name, width) in [("wide", 4096), ("narrow", 200)] {
+            let declarations = (0..width)
+                .map(|id| format!("c{id} TEXT"))
+                .collect::<Vec<_>>()
+                .join(",");
+            let values = (0..width)
+                .map(|id| format!("'{name}{id}'"))
+                .collect::<Vec<_>>()
+                .join(",");
+            write!(
+                sql,
+                "CREATE TABLE {name} ({declarations});\nINSERT INTO {name} VALUES ({values});\n"
+            )
+            .unwrap();
+        }
+        std::fs::write(&path, sql).unwrap();
+        let (ctx, mut app) = stage7_open(path, Encoding::Utf8);
+        stage7_grid(&mut app, &ctx, Vec::new());
+        assert_eq!(app.grid.columns.len(), 4096);
+        app.grid.x = app.grid.content_width() - 819.0;
+        stage7_grid(&mut app, &ctx, Vec::new());
+        poll_until_idle(&mut app, &ctx);
+        let page = app.page.as_ref().unwrap();
+        let slot = page.columns.binary_search(&4095).unwrap();
+        assert_eq!(page.rows[0].cells[slot], "wide4095");
+        app.grid.selected_col = Some(4095);
+        app.grid.columns[0].hidden = true;
+        app.grid.columns[1].align = egui::Align::Max;
+        app.grid.resize_column(2, 300.0);
+        app.grid.rebuild();
+        let session = app.grid.session;
+        let _ = stage7_click_label(&ctx, "narrow", |ctx| app.top_bar(ctx));
+        poll_until_idle(&mut app, &ctx);
+        assert_eq!(app.document.sql.as_ref().unwrap().active, 1);
+        assert_ne!(app.grid.session, session);
+        assert_eq!(app.grid.selected_col, None);
+        assert_eq!(app.grid.x, 0.0);
+        assert_eq!(app.grid.top, 0);
+        stage7_grid(&mut app, &ctx, Vec::new());
+        assert_eq!(app.grid.columns.len(), 200);
+        assert_eq!(app.page.as_ref().unwrap().rows[0].cells[0], "narrow0");
+
+        for scale in [1.0, 1.25, 1.5, 2.0] {
+            let mut input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(940.0, 620.0) / scale,
+                )),
+                ..Default::default()
+            };
+            input
+                .viewports
+                .get_mut(&egui::ViewportId::ROOT)
+                .unwrap()
+                .native_pixels_per_point = Some(scale);
+            let mut paint = |ctx: &egui::Context| {
+                app.top_bar(ctx);
+                app.status_bar(ctx);
+                egui::CentralPanel::default()
+                    .frame(egui::Frame::NONE)
+                    .show(ctx, |ui| app.table(ui, ctx));
+            };
+            let _ = ctx.run(input.clone(), &mut paint);
+            let frame = ctx.run(input, paint);
+            for label in [
+                "Перейти",
+                "Regex",
+                "Фильтр",
+                "Сброс",
+                "wide",
+                "narrow",
+                "Строка",
+            ] {
+                assert!(
+                    stage7_text_position(&frame.shapes, label).is_some(),
+                    "missing {label} at {scale}"
+                );
+            }
+        }
+        let _ = stage7_click_label(&ctx, "wide", |ctx| app.top_bar(ctx));
+        poll_until_idle(&mut app, &ctx);
+        stage7_grid(&mut app, &ctx, Vec::new());
+        assert_eq!(app.grid.columns.len(), 4096);
+        assert!(app.grid.columns.iter().all(|c| !c.hidden
+            && c.width == columns::DEFAULT_WIDTH
+            && c.align == egui::Align::Min));
+        assert_eq!(app.grid.selected_col, None);
+        assert_eq!(app.page.as_ref().unwrap().rows[0].cells[0], "wide0");
+    }
+
+    fn stage7_popup(app: &mut ExeditorApp, ctx: &egui::Context, pos: egui::Pos2) {
+        stage7_grid(app, ctx, Vec::new());
+        for pressed in [true, false] {
+            stage7_grid(
+                app,
+                ctx,
+                stage7_pointer(pos, egui::PointerButton::Secondary, pressed),
+            );
+        }
+    }
+
+    fn stage7_grid_panel(app: &mut ExeditorApp, ctx: &egui::Context) {
+        egui::CentralPanel::default()
+            .frame(egui::Frame::NONE)
+            .show(ctx, |ui| app.table(ui, ctx));
+    }
+
+    #[test]
+    fn header_context_menu_targets_visible_original_column_and_resize_reuses_the_page() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("menu.csv");
+        std::fs::write(&path, "x,left,20,yes\ny,right,10,no\nz,right,5,yes\n").unwrap();
+        let (ctx, mut app) = stage7_open(path, Encoding::Utf8);
+        stage7_grid(&mut app, &ctx, Vec::new());
+        app.grid.columns[0].hidden = true;
+        app.grid.rebuild();
+        let header = egui::pos2(315.0, 12.0);
+        let border = egui::pos2(454.0, 12.0);
+        let grown = egui::pos2(495.0, 12.0);
+        stage7_grid(&mut app, &ctx, Vec::new());
+        let page_before = app.page.as_ref().unwrap().rows.as_ptr();
+        stage7_grid(
+            &mut app,
+            &ctx,
+            stage7_pointer(border, egui::PointerButton::Primary, true),
+        );
+        stage7_grid(&mut app, &ctx, vec![egui::Event::PointerMoved(grown)]);
+        stage7_grid(&mut app, &ctx, vec![egui::Event::PointerMoved(grown)]);
+        stage7_grid(
+            &mut app,
+            &ctx,
+            stage7_pointer(grown, egui::PointerButton::Primary, false),
+        );
+        assert_eq!(app.grid.columns[2].width, columns::DEFAULT_WIDTH + 41.0);
+        assert!(app.foreground.is_none());
+        assert_eq!(app.page.as_ref().unwrap().rows.as_ptr(), page_before);
+        stage7_popup(&mut app, &ctx, header);
+        let _ = stage7_click_label(&ctx, "По правому краю", |ctx| {
+            stage7_grid_panel(&mut app, ctx)
+        });
+        assert_eq!(app.grid.columns[2].align, egui::Align::Max);
+        assert_eq!(app.grid.columns[1].align, egui::Align::Min);
+        stage7_popup(&mut app, &ctx, header);
+        let _ = stage7_click_label(&ctx, "Сбросить ширину", |ctx| {
+            stage7_grid_panel(&mut app, ctx)
+        });
+        assert_eq!(app.grid.columns[2].width, columns::DEFAULT_WIDTH);
+        assert!(app.foreground.is_none());
+        assert_eq!(app.page.as_ref().unwrap().rows.as_ptr(), page_before);
+        stage7_popup(&mut app, &ctx, header);
+        let _ = stage7_click_label(&ctx, "Сортировка", |ctx| {
+            stage7_grid_panel(&mut app, ctx)
+        });
+        let _ = stage7_click_label(&ctx, "0→9", |ctx| stage7_grid_panel(&mut app, ctx));
+        poll_until_idle(&mut app, &ctx);
+        assert_eq!(app.sort.view().unwrap().order().spec().keys[0].column, 2);
+        let rows: Vec<_> = app
+            .page
+            .as_ref()
+            .unwrap()
+            .rows
+            .iter()
+            .map(|row| row.number)
+            .collect();
+        assert_eq!(rows, [2, 1, 0]);
+
+        app.quick.text = "20".into();
+        stage7_popup(&mut app, &ctx, header);
+        let _ = stage7_click_label(
+            &ctx,
+            "Быстрый фильтр по столбцу",
+            |ctx| stage7_grid_panel(&mut app, ctx),
+        );
+        let _ = stage7_click_label(&ctx, "Применить", |ctx| {
+            stage7_grid_panel(&mut app, ctx)
+        });
+        poll_until_idle(&mut app, &ctx);
+        assert_eq!(app.grid.selected_col, Some(2));
+        assert_eq!(stage7_hits(&app), [0]);
+    }
+
+    #[test]
+    fn cell_bar_copies_cp1251_value_with_crlf_and_only_apply_publishes_the_draft() {
+        fn copied(out: &egui::FullOutput) -> Option<&str> {
+            out.platform_output
+                .commands
+                .iter()
+                .find_map(|command| match command {
+                    egui::OutputCommand::CopyText(text) => Some(text.as_str()),
+                    _ => None,
+                })
+        }
+        fn cell_frame(app: &mut ExeditorApp, ctx: &egui::Context) {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                ui.horizontal(|ui| app.cell_bar(ui, ctx));
+            });
+            app.editor_dialog(ctx);
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("cp1251.csv");
+        let header = format!("{}\r\n{}", "Имя".repeat(90), "ж");
+        let input = format!("\"{header}\",other\r\n\"я\r\nё\",text\r\n");
+        let (bytes, _, invalid) = encoding_rs::WINDOWS_1251.encode(&input);
+        assert!(!invalid);
+        std::fs::write(&path, bytes.as_ref()).unwrap();
+        let ctx = egui::Context::default();
+        let mut app = ExeditorApp::new(&eframe::CreationContext::_new_kittest(ctx.clone()), None);
+        app.header = true;
+        app.encoding = Encoding::Windows1251;
+        app.request_open(Some(path), &ctx);
+        poll_until_idle(&mut app, &ctx);
+        assert!(app.document.header, "{:?}", app.error);
+        stage7_click_grid(&mut app, &ctx, egui::pos2(150.0, 37.0));
+        assert_eq!(app.cell_value(), None);
+        app.load_selected_cell(&ctx);
+        poll_until_idle(&mut app, &ctx);
+        assert_eq!(app.cell_value(), Some("я\r\nё"));
+        assert_eq!(app.cell.chars, Some(4));
+        let pos = egui::pos2(150.0, 12.0);
+        stage7_popup(&mut app, &ctx, pos);
+        let out = stage7_click_label(
+            &ctx,
+            "Копировать текущую ячейку",
+            |ctx| stage7_grid_panel(&mut app, ctx),
+        );
+        assert_eq!(copied(&out), Some("я\r\nё"));
+        stage7_popup(&mut app, &ctx, pos);
+        let _ = stage7_click_label(&ctx, "Копировать имя столбца", |ctx| {
+            stage7_grid_panel(&mut app, ctx)
+        });
+        let output = stage7_frame(&ctx, Vec::new(), egui::Modifiers::NONE, |ctx| {
+            poll_until_idle(&mut app, ctx)
+        });
+        assert_eq!(copied(&output), Some(header.as_str()));
+
+        let _ = stage7_click_label(&ctx, "Изменить…", |ctx| cell_frame(&mut app, ctx));
+        let _ = stage7_frame(&ctx, Vec::new(), egui::Modifiers::NONE, |ctx| {
+            cell_frame(&mut app, ctx)
+        });
+        assert!(app.cell.expanded);
+        let original = app.editor.as_ref().unwrap().value.clone();
+        let _ = stage7_frame(
+            &ctx,
+            vec![egui::Event::Text(" Ж".into())],
+            egui::Modifiers::NONE,
+            |ctx| cell_frame(&mut app, ctx),
+        );
+        assert_ne!(app.editor.as_ref().unwrap().value, original);
+        assert!(app.delta.is_empty());
+        assert_eq!(app.cell.chars, Some(6));
+        let _ = stage7_click_label(&ctx, "Отмена", |ctx| cell_frame(&mut app, ctx));
+        assert!(app.editor.is_none());
+        assert!(app.delta.is_empty());
+        assert_eq!(app.cell.chars, Some(4));
+
+        let _ = stage7_click_label(&ctx, "Изменить…", |ctx| cell_frame(&mut app, ctx));
+        let _ = stage7_frame(&ctx, Vec::new(), egui::Modifiers::NONE, |ctx| {
+            cell_frame(&mut app, ctx)
+        });
+        let _ = stage7_frame(
+            &ctx,
+            vec![egui::Event::Text(" Ж".into())],
+            egui::Modifiers::NONE,
+            |ctx| cell_frame(&mut app, ctx),
+        );
+        let edited = app.editor.as_ref().unwrap().value.clone();
+        assert_ne!(edited, original);
+        assert!(app.delta.is_empty());
+        let _ = stage7_click_label(&ctx, "Применить", |ctx| cell_frame(&mut app, ctx));
+        poll_until_idle(&mut app, &ctx);
+        assert_eq!(
+            app.delta.get(1, 0),
+            Some(edited.as_str()),
+            "{:?}",
+            app.error
+        );
+        assert_eq!(app.cell.chars, Some(6));
+        app.change_history(false, &ctx);
+        poll_until_idle(&mut app, &ctx);
+        assert!(app.delta.is_empty());
+        assert_eq!(app.cell.chars, Some(4));
+        app.change_history(true, &ctx);
+        poll_until_idle(&mut app, &ctx);
+        assert_eq!(app.delta.get(1, 0), Some(edited.as_str()));
+        assert_eq!(app.cell.chars, Some(6));
+    }
+
+    #[test]
+    fn background_controls_pause_resume_and_cancel_a_running_job() {
+        let ctx = egui::Context::default();
+        let mut app = ExeditorApp::new(&eframe::CreationContext::_new_kittest(ctx.clone()), None);
+        let control = Arc::new(JobControl::new(IoMode::Fast));
+        let (release, wait) = std::sync::mpsc::channel();
+        let handle = thread::spawn({
+            let control = control.clone();
+            move || {
+                if wait.recv().is_ok() {
+                    assert!(control.checkpoint(0).is_err());
+                }
+            }
+        });
+        app.background = Some(Background {
+            handle,
+            control: control.clone(),
+            progress: Arc::default(),
+            search: None,
+            label: "Поиск",
+            user_paused: false,
+        });
+        let _ = stage7_click_label(&ctx, "Пауза", |ctx| app.status_bar(ctx));
+        assert!(control.is_paused());
+        assert!(app.background.as_ref().unwrap().user_paused);
+        let _ = stage7_click_label(&ctx, "Продолжить", |ctx| app.status_bar(ctx));
+        assert!(!control.is_paused());
+        let _ = stage7_click_label(&ctx, "Пауза", |ctx| app.status_bar(ctx));
+        let _ = stage7_click_label(&ctx, "Остановить", |ctx| app.status_bar(ctx));
+        assert!(control.is_cancelled());
+        release.send(()).unwrap();
+        poll_until_idle(&mut app, &ctx);
+        assert!(app.background.is_none());
+        assert!(app.error.is_none(), "{:?}", app.error);
     }
 }

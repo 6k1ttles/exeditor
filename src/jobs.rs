@@ -18,7 +18,7 @@ use crate::delta::DeltaSnapshot;
 use crate::filter::CompiledFilter;
 use crate::index::{NavigationStatus, SparseIndex};
 use crate::records::{RecordCursor, RecordSource, RowPosition};
-use crate::storage::{Encoding, Reader, Source};
+use crate::storage::{CsvDialect, Encoding, Reader, Source};
 use anyhow::{bail, Context, Result};
 use std::fs;
 use std::io::{BufWriter, Write};
@@ -477,11 +477,12 @@ pub fn run_filtered_export(
                     pending_bytes += UTF8_BOM.len();
                     wrote_bom = true;
                 }
-                // A filtered record moved to byte zero may begin with a
-                // literal U+FEFF. Quote the field so it survives reopening.
+                // A filtered record moved to byte zero may begin with a literal U+FEFF.
+                // Standard mode quotes the field; Literal mode prepends a file-level BOM.
+                let literal = source.options.dialect == CsvDialect::Literal;
                 let protect_initial_bom = status.matches == 0 && !wrote_bom && starts_with_bom;
                 let edited = has_delta(&delta, row);
-                let fields = if edited || protect_initial_bom {
+                let fields = if edited || (protect_initial_bom && !literal) {
                     Some(
                         source
                             .fields_with_edits(row, record, &delta)
@@ -508,9 +509,23 @@ pub fn run_filtered_export(
                     let newline_len = next_offset - offset - record.bytes.len() as u64;
                     if let Some(fields) = fields {
                         let encoded = encode_record(&fields, &source.options)?;
+                        if literal
+                            && status.matches == 0
+                            && !wrote_bom
+                            && encoded.starts_with(UTF8_BOM)
+                        {
+                            writer.write_all(UTF8_BOM)?;
+                            pending_bytes += UTF8_BOM.len();
+                            wrote_bom = true;
+                        }
                         writer.write_all(&encoded)?;
                         pending_bytes = pending_bytes.saturating_add(encoded.len());
                     } else {
+                        if literal && protect_initial_bom {
+                            writer.write_all(UTF8_BOM)?;
+                            pending_bytes += UTF8_BOM.len();
+                            wrote_bom = true;
+                        }
                         let raw = if bom {
                             &record.bytes[UTF8_BOM.len()..]
                         } else {

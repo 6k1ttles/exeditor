@@ -14,7 +14,7 @@ pub(crate) use projection::Projection;
 use self::decimal::Decimal;
 use crate::csv::{MAX_FIELDS, UTF8_BOM};
 use crate::records::{RecordRef, RecordSource};
-use crate::storage::{Encoding, Source};
+use crate::storage::{CsvDialect, Encoding, Source};
 use anyhow::{ensure, Context, Result};
 use regex::{Regex, RegexBuilder};
 use std::borrow::Cow;
@@ -212,11 +212,14 @@ impl CompiledFilter {
         if !self.record {
             return Ok(self.matches(fields));
         }
-        let delimiter = match table.cache_origin() {
-            Some((source, TableId::Csv)) => source.options.delimiter,
-            _ => b',',
+        let (delimiter, dialect) = match table.cache_origin() {
+            Some((source, TableId::Csv)) => (source.options.delimiter, source.options.dialect),
+            _ => (b',', CsvDialect::Standard),
         };
-        Ok(self.with_record(fields, &crate::records::render(fields, delimiter)?))
+        Ok(self.with_record(
+            fields,
+            &crate::records::render_with_dialect(fields, delimiter, dialect)?,
+        ))
     }
 
     fn with_record(&self, fields: &[String], text: &str) -> bool {
@@ -260,7 +263,8 @@ impl CompiledFilter {
         scratch: &mut Vec<u8>,
     ) -> Result<bool> {
         if source.options.encoding != Encoding::Utf8
-            || memchr::memchr2(b'"', b'\r', record.bytes).is_some()
+            || (source.options.dialect == CsvDialect::Standard
+                && memchr::memchr2(b'"', b'\r', record.bytes).is_some())
         {
             return self.matches_record(source, record, &source.decode(record)?, false);
         }

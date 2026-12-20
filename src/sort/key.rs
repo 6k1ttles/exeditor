@@ -20,11 +20,14 @@ pub enum Direction {
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[repr(u8)]
 pub enum Comparison {
     #[default]
-    Text,
+    Text = 0,
     /// Exact decimals precede non-numeric text in ascending order.
-    Number,
+    Number = 1,
+    /// Character count (`chars().count()`), with RowId ascending tie-breaker.
+    Length = 2,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -128,7 +131,10 @@ impl SortKey {
         }
         out.push(1);
         let start = out.len();
-        if self.comparison != Comparison::Number || !sort_number(text, out) {
+        if self.comparison == Comparison::Length {
+            let len = text.chars().count() as u64;
+            out.extend_from_slice(&len.to_be_bytes());
+        } else if self.comparison != Comparison::Number || !sort_number(text, out) {
             let value = if self.ignore_case {
                 Cow::Owned(text.to_lowercase())
             } else {

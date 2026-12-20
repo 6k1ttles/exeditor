@@ -12,6 +12,7 @@ use exeditor::{
     sort::{Comparison, Direction, Empty, Order, SortKey, SortOrigin, SortSpec, View, MAX_KEYS},
 };
 use std::sync::{mpsc, Arc, Mutex};
+use std::time::Duration;
 
 pub(super) const LABEL: &str = "Сортировка";
 
@@ -159,10 +160,10 @@ impl ExeditorApp {
         let (send, receive) = mpsc::channel();
         let task = SortTask {
             table,
-            index: self.index.clone(),
+            index: self.document.index.clone(),
             spec: SortSpec {
                 keys: self.sort.keys.clone(),
-                header: self.document_header,
+                header: self.document.header,
             },
             pages: self.sort.pages,
             previous: previous.map(|a| a.view.clone()),
@@ -193,7 +194,7 @@ impl ExeditorApp {
         }
     }
 
-    pub(super) fn finish_sort(&mut self, ok: bool, ctx: &egui::Context) {
+    pub(super) fn finish_sort(&mut self, ok: bool, elapsed: Duration, ctx: &egui::Context) {
         let Some(receiver) = self.sort.receiver.take() else {
             return;
         };
@@ -209,6 +210,14 @@ impl ExeditorApp {
             return;
         };
         let count = applied.view.len();
+        let order = applied.view.order();
+        let note = self
+            .stats
+            .record_sort_origin(order.origin(), order.on_ssd(), order.has_pages());
+        let dur_s = super::stats::fmt_duration_sec(elapsed);
+        self.stats
+            .record(super::stats::OpKind::Sort, elapsed, Some(count), note.clone());
+        self.notice = format!("Сортировка завершена ({note}) за {dur_s}");
         if applied.reset {
             self.page_start = 0;
         } else if self.page_start >= count {
@@ -216,52 +225,137 @@ impl ExeditorApp {
             self.page_start = count.saturating_sub(1) / step * step;
         }
         self.jump = (self.page_start + 1).to_string();
+        self.grid.top = self.page_start;
         self.sort.active = Some(applied);
         self.page = None;
         self.request_page(ctx);
     }
 
+    pub(super) fn sort_idle(&self) -> bool {
+        self.background.is_none()
+            && self.pending_job.is_none()
+            && self.foreground.is_none()
+            && self.editor.is_none()
+            && self.discard.is_none()
+            && !self.closing
+    }
+
+    pub(super) fn can_sort(&self) -> bool {
+        self.sort_idle()
+            && self.document.source.is_some()
+            && !self
+                .document
+                .index
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .needs_index_job()
+    }
+
+    /// Active column for 1-click toolbar sorting: highlighted column, else active cell's column.
+    pub(super) fn sort_target_col(&self) -> Option<usize> {
+        self.grid
+            .selected_col
+            .or_else(|| self.cell.target.map(|t| t.column))
+    }
+
+    pub(super) fn quick_sort(
+        &mut self,
+        column: usize,
+        comparison: Comparison,
+        direction: Direction,
+        ctx: &egui::Context,
+    ) {
+        if self.can_sort() {
+            self.sort.keys = vec![SortKey {
+                column,
+                comparison,
+                direction,
+                ..SortKey::default()
+            }];
+            match self.enqueue_sort(true) {
+                Ok(()) => self.start_pending_job(ctx),
+                Err(error) => self.error = Some(error.to_string()),
+            }
+        }
+    }
+
+    pub(super) fn reset_order(&mut self, ctx: &egui::Context) {
+        if self.sort.view().is_some() && self.sort_idle() {
+            self.sort.clear();
+            self.page = None;
+            self.page_start = 0;
+            self.grid.top = 0;
+            self.jump = "1".into();
+            self.request_page(ctx);
+        }
+    }
+
     pub(super) fn sort_panel(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
-        ui.separator();
-        ui.label(RichText::new("СОРТИРОВКА").small().strong().color(MUTED));
+        ui.label(
+            RichText::new("Выберите порядок столбцов для сортировки. При равенстве значений сохраняется исходный порядок строк.")
+                .small()
+                .color(MUTED),
+        );
+        ui.add_space(6.0);
         if self.sort.keys.is_empty() {
-            self.sort.keys.push(SortKey::default());
+            let col = self.sort_target_col().unwrap_or(0);
+            self.sort.keys.push(SortKey {
+                column: col,
+                ..SortKey::default()
+            });
         }
         let multiple = self.sort.keys.len() > 1;
         let mut remove = None;
         for (i, key) in self.sort.keys.iter_mut().enumerate() {
-            ui.push_id(("sort-key", i), |ui| {
-                ui.horizontal(|ui| {
-                    ui.label(format!("{} · Столбец", i + 1));
-                    let mut number = key.column + 1;
-                    ui.add(egui::DragValue::new(&mut number).range(1..=MAX_FIELDS));
-                    key.column = number - 1;
-                    if multiple && ui.small_button("×").clicked() {
-                        remove = Some(i);
-                    }
-                });
-                if let Some(name) = self.headings.get(key.column) {
-                    ui.label(RichText::new(name).small().color(MUTED));
-                }
-                ui.horizontal(|ui| {
-                    ui.selectable_value(&mut key.direction, Direction::Asc, "ASC");
-                    ui.selectable_value(&mut key.direction, Direction::Desc, "DESC");
-                    ui.separator();
-                    ui.selectable_value(&mut key.comparison, Comparison::Text, "Текст");
-                    ui.selectable_value(&mut key.comparison, Comparison::Number, "Число");
-                });
-                ui.checkbox(&mut key.ignore_case, "Без учёта регистра");
-                ui.horizontal(|ui| {
-                    ui.label("Пустые");
-                    ui.selectable_value(&mut key.empty, Empty::First, "В начале");
-                    ui.selectable_value(&mut key.empty, Empty::Last, "В конце");
-                });
+            ui.push_id(("sort-rule", i), |ui| {
+                egui::Frame::new()
+                    .fill(super::theme::SURFACE)
+                    .stroke((1.0, super::theme::BORDER))
+                    .inner_margin(egui::Margin::same(8))
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.strong(if i == 0 {
+                                "Сначала по столбцу"
+                            } else {
+                                "Затем по столбцу"
+                            });
+                            let mut number = key.column + 1;
+                            ui.add(egui::DragValue::new(&mut number).range(1..=MAX_FIELDS));
+                            key.column = number - 1;
+                            if multiple && ui.small_button("×").on_hover_text("Убрать правило").clicked() {
+                                remove = Some(i);
+                            }
+                        });
+                        if let Some(name) = self.headings.get(key.column).filter(|s| !s.is_empty()) {
+                            ui.label(RichText::new(name).small().color(MUTED));
+                        }
+                        ui.horizontal_wrapped(|ui| {
+                            ui.selectable_value(&mut key.direction, Direction::Asc, "По возрастанию");
+                            ui.selectable_value(&mut key.direction, Direction::Desc, "По убыванию");
+                        });
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label("Сравнивать как:");
+                            ui.selectable_value(&mut key.comparison, Comparison::Text, "Текст");
+                            ui.selectable_value(&mut key.comparison, Comparison::Number, "Число");
+                            ui.selectable_value(&mut key.comparison, Comparison::Length, "Длина");
+                        });
+                        ui.add_enabled(
+                            key.comparison != Comparison::Length,
+                            egui::Checkbox::new(&mut key.ignore_case, "Без учёта регистра"),
+                        );
+                        ui.horizontal(|ui| {
+                            ui.label("Пустые значения:");
+                            ui.selectable_value(&mut key.empty, Empty::First, "В начале");
+                            ui.selectable_value(&mut key.empty, Empty::Last, "В конце");
+                        });
+                    });
+                ui.add_space(3.0);
             });
         }
         if let Some(i) = remove {
             self.sort.keys.remove(i);
         }
-        if self.sort.keys.len() < MAX_KEYS && ui.small_button("+ Ещё ключ").clicked() {
+        if self.sort.keys.len() < MAX_KEYS && ui.button("+ Добавить столбец").clicked() {
             let column = (0..MAX_FIELDS)
                 .find(|&col| self.sort.keys.iter().all(|k| k.column != col))
                 .unwrap_or(0);
@@ -270,38 +364,45 @@ impl ExeditorApp {
                 ..SortKey::default()
             });
         }
-        ui.checkbox(&mut self.sort.pages, "Страницы на HDD")
+        ui.add_space(4.0);
+        ui.checkbox(&mut self.sort.pages, "Ускорить прокрутку (копия на HDD)")
             .on_hover_text(
-            "Дополнительная копия записей в порядке сортировки для быстрой прокрутки и экспорта",
-        );
+                "Дополнительная копия записей в порядке сортировки для быстрой прокрутки и экспорта",
+            );
         let ready = !self
+            .document
             .index
             .read()
             .unwrap_or_else(|e| e.into_inner())
             .needs_index_job();
-        let idle = self.background.is_none()
-            && self.pending_job.is_none()
-            && self.foreground.is_none()
-            && self.editor.is_none()
-            && !self.closing;
-        if ui
-            .add_enabled(ready && idle, egui::Button::new("Сортировать"))
-            .clicked()
-        {
-            match self.enqueue_sort(true) {
-                Ok(()) => self.start_pending_job(ctx),
-                Err(error) => self.error = Some(error.to_string()),
+        let idle = self.sort_idle();
+        ui.horizontal(|ui| {
+            if ui
+                .add_enabled(ready && idle, egui::Button::new("Сортировать"))
+                .clicked()
+            {
+                match self.enqueue_sort(true) {
+                    Ok(()) => self.start_pending_job(ctx),
+                    Err(error) => self.error = Some(error.to_string()),
+                }
             }
-        }
+            if self.sort.view().is_some()
+                && ui
+                    .add_enabled(idle, egui::Button::new("Сбросить сортировку"))
+                    .clicked()
+            {
+                self.reset_order(ctx);
+            }
+        });
         if !ready {
-            ui.weak("Ожидание полной карты строк");
+            ui.weak("Подождите, пока завершится индексация файла");
         }
         if let Some(view) = self.sort.view() {
             let order = view.order();
             let origin = match order.origin() {
                 SortOrigin::Dictionary => "Словарь",
-                SortOrigin::External => "Слияние",
-                SortOrigin::Saved => "Сохранён",
+                SortOrigin::External => "Внешнее слияние",
+                SortOrigin::Saved => "Сохранённый порядок",
             };
             let storage = if order.on_ssd() { "SSD" } else { "HDD" };
             let pages = if order.has_pages() {
@@ -310,31 +411,27 @@ impl ExeditorApp {
                 ""
             };
             ui.weak(format!("{origin} · {storage}{pages}"));
-            let keys = order
+            let cols = order
                 .spec()
                 .keys
                 .iter()
                 .map(|key| {
                     let dir = if key.direction == Direction::Asc {
-                        "↑"
+                        "возр."
                     } else {
-                        "↓"
+                        "убыв."
                     };
-                    format!("{}{dir}", key.column + 1)
+                    let mode = match key.comparison {
+                        Comparison::Text => "",
+                        Comparison::Number => " числ.,",
+                        Comparison::Length => " дл.,",
+                    };
+                    format!("{} ({mode} {dir})", key.column + 1)
+                        .replace("( ", "(")
                 })
                 .collect::<Vec<_>>()
                 .join(", ");
-            ui.label(format!("Порядок столбцов {keys}"));
-            if ui
-                .add_enabled(idle, egui::Button::new("Исходный порядок"))
-                .clicked()
-            {
-                self.sort.clear();
-                self.page = None;
-                self.page_start = 0;
-                self.jump = "1".into();
-                self.request_page(ctx);
-            }
+            ui.label(format!("Активный порядок: столбцы {cols}"));
         }
     }
 }

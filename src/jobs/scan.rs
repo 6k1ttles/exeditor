@@ -7,7 +7,7 @@ use crate::csv::scan::{self, Framer};
 use crate::delta::DeltaSnapshot;
 use crate::filter::CompiledFilter;
 use crate::records::{RecordSource, RowPosition};
-use crate::storage::{Reader, Source};
+use crate::storage::{CsvDialect, Reader, Source};
 use anyhow::{ensure, Context, Result};
 use std::collections::VecDeque;
 use std::sync::mpsc::{self, Receiver, SyncSender};
@@ -43,7 +43,7 @@ impl Block {
         self.bytes.clear();
         self.ends.clear();
         self.selected.clear();
-        let mut framer = Framer::default();
+        let mut framer = Framer::new(source.options.dialect == CsvDialect::Literal);
         loop {
             check_control(control)?;
             let window = reader.window_from(offset)?;

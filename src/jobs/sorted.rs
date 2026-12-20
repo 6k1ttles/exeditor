@@ -13,7 +13,7 @@ use crate::filter::CompiledFilter;
 use crate::index::SparseIndex;
 use crate::records::{RecordCursor, RecordRef, RecordSource};
 use crate::sort::{Order, View};
-use crate::storage::{CsvOptions, Encoding};
+use crate::storage::{CsvDialect, CsvOptions, Encoding};
 use anyhow::{bail, Context, Result};
 use std::io::{BufWriter, Write};
 use std::path::PathBuf;
@@ -62,6 +62,7 @@ impl<W: Write> CsvWriter<'_, W> {
                 return Ok(0);
             }
         }
+        let literal = !self.sql && self.options.dialect == CsvDialect::Literal;
         let encoded;
         let bytes = if self.sql || edited {
             encoded = encode_record(&fields, self.options)?;
@@ -75,7 +76,13 @@ impl<W: Write> CsvWriter<'_, W> {
         // middle. Insert a separator only when a following row is emitted.
         // A later literal U+FEFF that moves to byte zero needs a file
         // marker of its own. Preserve every byte of the original record.
-        if protect && !edited {
+        if (protect && !edited)
+            || (literal
+                && self.at_start
+                && self.options.encoding == Encoding::Utf8
+                && edited
+                && bytes.starts_with(UTF8_BOM))
+        {
             self.output.write_all(UTF8_BOM)?;
         }
         if self.unterminated {
@@ -130,6 +137,7 @@ pub fn run_sorted_export<S: RecordSource>(
         let mut options = source.options.clone();
         if sql {
             options.delimiter = b',';
+            options.dialect = CsvDialect::Standard;
         }
         let mut temporary = export_file(&destination)?;
         {

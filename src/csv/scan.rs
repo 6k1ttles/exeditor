@@ -5,7 +5,7 @@
 
 use super::UTF8_BOM;
 use crate::records::{Record, RecordRef};
-use crate::storage::{CsvOptions, Encoding};
+use crate::storage::{CsvDialect, CsvOptions, Encoding};
 use anyhow::{bail, ensure, Context, Result};
 use memchr::{memchr, memchr2, memchr2_iter, memchr_iter, memrchr};
 
@@ -13,16 +13,31 @@ use memchr::{memchr, memchr2, memchr2_iter, memchr_iter, memrchr};
 /// occurs, append the entire piece and continue with the same framer.
 #[derive(Default)]
 pub(crate) struct Framer {
+    literal: bool,
     quoted: bool,
     saw_quote: bool,
 }
 
 impl Framer {
+    pub(crate) fn new(literal: bool) -> Self {
+        Self {
+            literal,
+            ..Self::default()
+        }
+    }
+
     /// Return the longest prefix ending outside quotes, including its LF.
     /// Quote parity at LF is exact for valid CSV: the two quotes in an escape
     /// toggle twice, even if they land on different sides of a piece boundary.
     /// The backward walk normally visits only the last few bytes of the piece.
     pub(crate) fn split(&mut self, bytes: &[u8], eof: bool) -> Option<usize> {
+        if self.literal {
+            return if eof {
+                Some(bytes.len())
+            } else {
+                memrchr(b'\n', bytes).map(|i| i + 1)
+            };
+        }
         if eof {
             self.saw_quote |= memchr(b'"', bytes).is_some();
             return Some(bytes.len());
@@ -49,8 +64,9 @@ impl Framer {
     }
 
     /// A quote in the unconsumed suffix may conservatively disable the fast path.
+    /// Literal mode never enters quotes, so it always uses the fast LF path.
     pub(crate) fn quote_free(&self) -> bool {
-        !self.saw_quote
+        self.literal || !self.saw_quote
     }
 }
 
@@ -94,7 +110,11 @@ impl RecordScanner {
         let remaining = limit.saturating_add(2) - self.previous_bytes;
         let bytes = &input[..input.len().min(remaining)];
         let position = start + self.previous_bytes as u64;
-        let lf = self.find_lf(bytes, position, options)?;
+        let lf = if options.dialect == CsvDialect::Literal {
+            memchr(b'\n', bytes)
+        } else {
+            self.find_lf(bytes, position, options)?
+        };
         let end = lf.unwrap_or(bytes.len());
         let cr = if end == 0 {
             self.previous_cr

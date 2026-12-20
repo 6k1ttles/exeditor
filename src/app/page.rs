@@ -1,6 +1,7 @@
 //! Foreground reads for grid pages and isolated membership changes.
 
-use super::{preview, Page, PageRequest, PageRow, SharedIndex, Table, COLUMNS, PAGE_ROWS};
+use super::columns::INITIAL;
+use super::{preview, Page, PageRequest, PageRow, SharedIndex, Table, PAGE_ROWS};
 use anyhow::{bail, ensure, Context, Result};
 use exeditor::records::{RecordCursor, RecordSource};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -37,10 +38,30 @@ pub(super) fn locate(
     Ok(offset)
 }
 
+impl PageRow {
+    /// Decode one record using the existing adapter. Retain only short previews
+    /// in projection order. Missing trailing fields stay absent.
+    fn project(number: u64, offset: u64, fields: &[String], columns: &[usize]) -> Self {
+        let (cells, truncated) = columns
+            .iter()
+            .map_while(|&column| fields.get(column))
+            .map(|value| preview(value))
+            .unzip();
+        Self {
+            number,
+            offset,
+            cells,
+            truncated,
+            column_count: fields.len(),
+        }
+    }
+}
+
 /// Sorted navigation keeps original RowIds and locators for the editor.
 /// The view chooses HDD pages or a batch grouped by physical position.
 pub(super) fn read_sorted(
     request: PageRequest<Table, u64>,
+    columns: Vec<usize>,
     view: &exeditor::sort::View,
     filtered: bool,
     cancelled: &AtomicBool,
@@ -58,25 +79,13 @@ pub(super) fn read_sorted(
         },
         |row, record| {
             let fields = request.source.decode(record)?;
-            let (cells, truncated) = fields
-                .iter()
-                .skip(request.column)
-                .take(COLUMNS)
-                .map(|s| preview(s))
-                .unzip();
-            rows.push(PageRow {
-                number: row,
-                offset: record.offset,
-                cells,
-                truncated,
-                column_count: fields.len(),
-            });
+            rows.push(PageRow::project(row, record.offset, &fields, &columns));
             Ok(())
         },
     )?;
     Ok(Page {
         start: request.start,
-        column: request.column,
+        columns,
         filtered,
         rows,
         eof: end == view.len(),
@@ -88,19 +97,24 @@ pub(super) fn read_page<S: RecordSource>(
     request: PageRequest<S>,
     cancelled: &AtomicBool,
 ) -> Result<Page> {
-    read_rows(request, cancelled, |hit| (hit.row, Some(hit.offset)))
+    let columns = (request.column..request.column + INITIAL).collect();
+    read_rows(request, columns, cancelled, |hit| {
+        (hit.row, Some(hit.offset))
+    })
 }
 
 /// Resolve only visible bitmap ordinals. The grid retains no per-hit offsets.
 pub(super) fn read_bitmap_page(
     request: PageRequest<Table, u64>,
+    columns: Vec<usize>,
     cancelled: &AtomicBool,
 ) -> Result<Page> {
-    read_rows(request, cancelled, |&row| (row, None))
+    read_rows(request, columns, cancelled, |&row| (row, None))
 }
 
 fn read_rows<S: RecordSource, H>(
     request: PageRequest<S, H>,
+    columns: Vec<usize>,
     cancelled: &AtomicBool,
     target: impl Fn(&H) -> (u64, Option<u64>),
 ) -> Result<Page> {
@@ -179,20 +193,7 @@ fn read_rows<S: RecordSource, H>(
             break;
         };
         let fields = request.source.decode(record)?;
-        let column_count = fields.len();
-        let (cells, truncated): (Vec<_>, Vec<_>) = fields
-            .iter()
-            .skip(request.column)
-            .take(COLUMNS)
-            .map(|s| preview(s))
-            .unzip();
-        rows.push(PageRow {
-            number: row,
-            offset,
-            cells,
-            truncated,
-            column_count,
-        });
+        rows.push(PageRow::project(row, offset, &fields, &columns));
         if !filtered {
             request
                 .index
@@ -215,7 +216,7 @@ fn read_rows<S: RecordSource, H>(
     }
     Ok(Page {
         start: request.start,
-        column: request.column,
+        columns,
         filtered,
         rows,
         eof,

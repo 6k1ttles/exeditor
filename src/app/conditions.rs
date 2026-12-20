@@ -1,7 +1,7 @@
 //! Draft filter controls. Editing a draft does not change the running search
 //! or the export predicate until the user applies a valid expression.
 
-use super::{ACCENT, MUTED};
+use super::MUTED;
 use anyhow::{ensure, Context, Result};
 use eframe::egui::{self, RichText};
 use exeditor::csv::MAX_FIELDS;
@@ -17,9 +17,9 @@ const OPERATORS: [(Operator, &str); 12] = [
     (Operator::StartsWith, "Начинается с"),
     (Operator::EndsWith, "Оканчивается на"),
     (Operator::Less, "<"),
-    (Operator::LessOrEqual, "≤"),
+    (Operator::LessOrEqual, "<="),
     (Operator::Greater, ">"),
-    (Operator::GreaterOrEqual, "≥"),
+    (Operator::GreaterOrEqual, ">="),
 ];
 
 #[derive(Default)]
@@ -96,7 +96,6 @@ impl Clause {
 
 pub(super) struct FilterEditor {
     clauses: Vec<Clause>,
-    expanded: bool,
     pub(super) dirty: bool,
 }
 
@@ -104,7 +103,6 @@ impl Default for FilterEditor {
     fn default() -> Self {
         Self {
             clauses: vec![Clause::default()],
-            expanded: false,
             dirty: false,
         }
     }
@@ -126,55 +124,9 @@ impl FilterEditor {
         Ok(groups)
     }
 
-    /// The compact editor and the detailed window share the first condition.
-    pub(super) fn show(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) -> bool {
-        let first = &mut self.clauses[0];
-        let input = ui.add(
-            egui::TextEdit::singleline(&mut first.value)
-                .id(egui::Id::new("search_field"))
-                .hint_text("Текст или шаблон…")
-                .char_limit(MAX_VALUE_BYTES)
-                .desired_width(f32::INFINITY),
-        );
-        self.dirty |= input.changed();
-        let enter = input.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
-        ui.horizontal(|ui| {
-            ui.label("Столбцы");
-            self.dirty |= first.column_field(ui, 148.0);
-        });
-        ui.horizontal(|ui| {
-            self.dirty |= first.operator(ui);
-            self.dirty |= ui.checkbox(&mut first.case_sensitive, "Регистр").changed();
-        });
-        let count = self.clauses.len();
-        if ui.button(format!("Условия И / ИЛИ ({count})…")).clicked() {
-            self.expanded = true;
-        }
-        let mut apply = ui
-            .add_sized(
-                [ui.available_width(), 33.0],
-                egui::Button::new(RichText::new("Найти строки").color(ACCENT)),
-            )
-            .clicked()
-            || enter;
-        if self.expanded {
-            let enabled = ui.is_enabled();
-            let mut open = true;
-            egui::Window::new("Составной фильтр")
-                .open(&mut open)
-                .collapsible(false)
-                .default_width(670.0)
-                .show(ctx, |ui| {
-                    ui.add_enabled_ui(enabled, |ui| {
-                        apply |= self.details(ui);
-                    });
-                });
-            self.expanded = open && !apply;
-        }
-        apply
-    }
-
-    fn details(&mut self, ui: &mut egui::Ui) -> bool {
+    /// Only explicit conditions belong to this dialog. A selected grid
+    /// column never changes or narrows the manual OR-of-AND expression.
+    pub(super) fn details(&mut self, ui: &mut egui::Ui) -> bool {
         ui.label("И связывает условия в группе. ИЛИ начинает новую группу.");
         ui.label(RichText::new("Столбцы — номера через запятую или пусто для всех. «Не равно» исключает любое равное значение.").small().color(MUTED));
         let mut remove = None;
@@ -230,7 +182,7 @@ impl FilterEditor {
             self.dirty = true;
         }
         ui.separator();
-        ui.label("Сравнения <, ≤, >, ≥ с числом пропускают нечисловые ячейки. Равенство проверяет текст.");
+        ui.label("Сравнения <, <=, >, >= с числом пропускают нечисловые ячейки. Равенство проверяет текст.");
         ui.label(
             RichText::new(
                 "Regex применяется к одной ячейке. Для поиска через перевод строки добавьте (?s).",
@@ -254,7 +206,7 @@ impl FilterEditor {
                 self.clauses = vec![Clause::default()];
                 self.dirty = true;
             }
-            ui.button(RichText::new("Применить").color(ACCENT))
+            ui.button(RichText::new("Применить").color(super::theme::LINK_TEXT))
                 .clicked()
         })
         .inner
